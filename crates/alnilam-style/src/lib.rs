@@ -42,6 +42,7 @@ ul ul ul, ol ul ul, ul ol ul, ol ol ul { list-style-type: square }
 dd { margin-inline-start: 40px }
 blockquote, figure { margin-inline-start: 40px; margin-inline-end: 40px }
 b, strong, th, dt { font-weight: bold }
+i, em, cite, var, dfn, address { font-style: italic }
 a:link { color: #0000ee; text-decoration: underline }
 u, ins { text-decoration: underline }
 small { font-size: smaller }
@@ -296,6 +297,10 @@ pub struct ComputedStyle {
     pub position: Position,
     /// top, right, bottom, left
     pub inset: [Option<Dim>; 4],
+    /// `font-style: italic | oblique`
+    pub italic: bool,
+    /// Generated text of a `::before`/`::after` box (`content`); None = no box.
+    pub content: Option<String>,
     /// `z-index` (None = auto)
     pub z_index: Option<i32>,
     pub float: Float,
@@ -356,6 +361,8 @@ impl ComputedStyle {
             box_sizing_border: false,
             position: Position::Static,
             inset: [None; 4],
+            italic: false,
+            content: None,
             z_index: None,
             float: Float::None,
             visible: true,
@@ -386,6 +393,7 @@ impl ComputedStyle {
             color: p.color,
             font_size: p.font_size,
             bold: p.bold,
+            italic: p.italic,
             monospace: p.monospace,
             underline: p.underline,
             line_height: p.line_height,
@@ -634,6 +642,68 @@ impl StyleEngine {
         self.sheets.push(s);
     }
 
+    /// Insert generated `::before` / `::after` elements (each with one empty text child) for
+    /// elements some rule targets with those pseudo-elements. Call before [`Self::compute`],
+    /// then [`fill_generated_content`] after it.
+    pub fn generate_pseudo(&self, doc: &mut Document) {
+        let sels: Vec<(&Selector, &'static str)> = self
+            .sheets
+            .iter()
+            .flat_map(|sh| sh.rules.iter())
+            .filter(|r| r.media.as_ref().is_none_or(|m| m.matches(&self.media)))
+            .flat_map(|r| r.selectors.iter())
+            .filter_map(|sel| pseudo_target(sel).map(|t| (sel, t)))
+            .collect();
+        if sels.is_empty() {
+            return;
+        }
+        let mut todo: Vec<(NodeId, bool, bool)> = Vec::new();
+        {
+            let cx = MatchCx { doc, hover: self.hover };
+            for i in 0..doc.nodes.len() {
+                let id = NodeId(i as u32);
+                let Some(e) = doc.element(id) else { continue };
+                if is_pseudo(e)
+                    || matches!(
+                        e.name.as_str(),
+                        "img" | "input" | "br" | "hr" | "svg" | "select" | "textarea" | "iframe" | "video"
+                    )
+                {
+                    continue;
+                }
+                let (mut b, mut a) = (false, false);
+                for &(sel, t) in &sels {
+                    if (t == PSEUDO_BEFORE && !b || t == PSEUDO_AFTER && !a) && cx.matches_originating(id, e, sel) {
+                        if t == PSEUDO_BEFORE {
+                            b = true;
+                        } else {
+                            a = true;
+                        }
+                    }
+                }
+                if b || a {
+                    todo.push((id, b, a));
+                }
+            }
+        }
+        for (id, b, a) in todo {
+            let mk = |name: &str| {
+                NodeData::Element(ElementData {
+                    name: name.to_owned(),
+                    attrs: Vec::new(),
+                })
+            };
+            if b {
+                let g = doc.insert_child(id, 0, mk(PSEUDO_BEFORE));
+                doc.insert_child(g, 0, NodeData::Text(String::new()));
+            }
+            if a {
+                let g = doc.insert_child(id, usize::MAX, mk(PSEUDO_AFTER));
+                doc.insert_child(g, 0, NodeData::Text(String::new()));
+            }
+        }
+    }
+
     pub fn compute(&self, doc: &Document) -> StyleMap {
         const NONE: u32 = u32::MAX;
         let mut styles: Vec<ComputedStyle> = Vec::with_capacity(doc.nodes.len() / 2 + 1);
@@ -681,19 +751,25 @@ impl StyleEngine {
                             }
                         }
                     };
-                    if let Some(i) = e.id() {
+                    // generated elements are found through their originating element's keys
+                    let key = if is_pseudo(e) {
+                        node.parent.and_then(|p| doc.element(p)).unwrap_or(e)
+                    } else {
+                        e
+                    };
+                    if let Some(i) = key.id() {
                         if let Some(l) = ix.by_id.get(i) {
                             test(l);
                         }
                     }
-                    if let Some(cls) = e.attr("class") {
+                    if let Some(cls) = key.attr("class") {
                         for c in cls.split_ascii_whitespace() {
                             if let Some(l) = ix.by_class.get(c) {
                                 test(l);
                             }
                         }
                     }
-                    if let Some(l) = ix.by_tag.get(e.name.as_str()) {
+                    if let Some(l) = ix.by_tag.get(key.name.as_str()) {
                         test(l);
                     }
                     test(&ix.universal);
@@ -749,6 +825,9 @@ impl StyleEngine {
                         }
                     }
                     finalize(&mut s, parent_style, e);
+                    if is_pseudo(e) && s.content.is_none() {
+                        s.display = Display::None;
+                    }
                     if e.name == "html" {
                         env.root_font = s.font_size;
                     }
@@ -775,6 +854,24 @@ impl StyleEngine {
             }
         }
         StyleMap { styles, slot }
+    }
+}
+
+/// Put each rendered generated element's `content` text into its text child.
+pub fn fill_generated_content(doc: &mut Document, styles: &StyleMap) {
+    for i in 0..doc.nodes.len() {
+        let id = NodeId(i as u32);
+        if !doc.element(id).is_some_and(is_pseudo) {
+            continue;
+        }
+        let Some(text) = styles.get(id).filter(|s| s.display != Display::None).and_then(|s| s.content.clone()) else {
+            continue;
+        };
+        if let Some(&c) = doc.get(id).children.first() {
+            if let NodeData::Text(t) = &mut doc.nodes[c.idx()].data {
+                *t = text;
+            }
+        }
     }
 }
 
@@ -824,7 +921,7 @@ impl MatchCx<'_> {
             Some(p) => &self.doc.get(p).children,
             None => &[],
         };
-        kids.iter().copied().filter(|&c| self.doc.element(c).is_some())
+        kids.iter().copied().filter(|&c| self.doc.element(c).is_some_and(|e| !is_pseudo(e)))
     }
 
     /// 1-based index among element siblings (optionally of the same type), and their count.
@@ -849,7 +946,7 @@ impl MatchCx<'_> {
         let p = self.doc.get(id).parent?;
         let kids = &self.doc.get(p).children;
         let pos = kids.iter().position(|&c| c == id)?;
-        kids[..pos].iter().rev().copied().find(|&c| self.doc.element(c).is_some())
+        kids[..pos].iter().rev().copied().find(|&c| self.doc.element(c).is_some_and(|e| !is_pseudo(e)))
     }
 
     fn is_hovered(&self, id: NodeId) -> bool {
@@ -913,11 +1010,29 @@ impl MatchCx<'_> {
             PseudoClass::Never => false,
             PseudoClass::Not(list) => !list.iter().any(|c| self.compound_matches(id, e, c)),
             PseudoClass::Is(list, _) => list.iter().any(|c| self.compound_matches(id, e, c)),
+            PseudoClass::Before | PseudoClass::After => true,
         })
     }
 
     /// Right-to-left matching with backtracking for descendant / sibling combinators.
     pub fn matches(&self, id: NodeId, e: &ElementData, sel: &Selector) -> bool {
+        match pseudo_target(sel) {
+            // `x::before` matches the generated child when `x` matches its originating element
+            Some(tag) => {
+                if e.name != tag {
+                    return false;
+                }
+                let Some(p) = self.doc.get(id).parent else { return false };
+                let Some(pe) = self.doc.element(p) else { return false };
+                self.matches_originating(p, pe, sel)
+            }
+            None if is_pseudo(e) => false,
+            None => self.matches_originating(id, e, sel),
+        }
+    }
+
+    /// Match ignoring any pseudo-element on the selector (i.e. against the originating element).
+    pub fn matches_originating(&self, id: NodeId, e: &ElementData, sel: &Selector) -> bool {
         if !self.compound_matches(id, e, &sel.parts[0].0) {
             return false;
         }
@@ -1036,6 +1151,76 @@ fn side_index(side: &str, dir: Direction) -> Option<usize> {
         }
         _ => return None,
     })
+}
+
+/// Text of a `content` value: strings and quotes concatenated; `none`/`normal` → no box.
+/// Private-use code points (icon fonts we do not have) are dropped instead of drawing tofu.
+fn content_text(value: &[Value]) -> Option<String> {
+    let mut out = String::new();
+    for v in value {
+        match v {
+            Value::Str(t) => out.extend(css_unescape(t).chars().filter(|c| !('\u{E000}'..='\u{F8FF}').contains(c))),
+            Value::Keyword(k) => match k.as_str() {
+                "none" | "normal" => return None,
+                "open-quote" => out.push('\u{201C}'),
+                "close-quote" => out.push('\u{201D}'),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Decode CSS string escapes (`\\201C`, `\\"`); a single whitespace after a hex escape is eaten.
+fn css_unescape(t: &str) -> String {
+    if !t.contains('\\') {
+        return t.to_owned();
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut it = t.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && it.peek().is_some_and(|h| h.is_ascii_hexdigit()) {
+            hex.extend(it.next());
+        }
+        if hex.is_empty() {
+            match it.next() {
+                Some('\n') | None => {}
+                Some(o) => out.push(o),
+            }
+            continue;
+        }
+        if it.peek().is_some_and(|w| w.is_whitespace()) {
+            it.next();
+        }
+        let cp = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).filter(|&c| c != '\0');
+        out.push(cp.unwrap_or('\u{FFFD}'));
+    }
+    out
+}
+
+/// Name of the generated element a selector's pseudo-element targets, if any.
+fn pseudo_target(sel: &Selector) -> Option<&'static str> {
+    sel.parts.first()?.0.pseudos.iter().find_map(|p| match p {
+        PseudoClass::Before => Some(PSEUDO_BEFORE),
+        PseudoClass::After => Some(PSEUDO_AFTER),
+        _ => None,
+    })
+}
+
+/// Tag of the generated `::before` element.
+pub const PSEUDO_BEFORE: &str = "::before";
+/// Tag of the generated `::after` element.
+pub const PSEUDO_AFTER: &str = "::after";
+
+/// Generated (pseudo) element?
+pub fn is_pseudo(e: &ElementData) -> bool {
+    e.name.starts_with("::")
 }
 
 fn align_kw(kw: &str) -> Option<Align> {
@@ -1250,6 +1435,8 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
                 _ => s.position,
             }
         }
+        "font-style" => s.italic = matches!(kw, "italic" | "oblique"),
+        "content" => s.content = content_text(&d.value),
         "z-index" => {
             s.z_index = match v {
                 Value::Number(z) if z.fract() == 0.0 => Some(*z as i32),
@@ -1607,5 +1794,28 @@ mod tests {
         assert_eq!(c("i"), Color::rgb(0, 0, 255));
         assert_eq!(c("u"), Color::rgb(0, 128, 0));
         assert_eq!(m.get(d.find("u").unwrap()).unwrap().font_size, 16.0, "missing ancestor class rejected");
+    }
+
+    #[test]
+    fn before_after_generated_content() {
+        let mut d = Document::parse("<style>p.q::before{content:\"\\00AB\" ;color:#ff0000} p:after{content:'!' ' end'} li::before{content:none} p::marker{content:'x'}</style><p class=q>hi</p><p>yo</p><ul><li>a</li></ul>");
+        let mut e = StyleEngine::default();
+        e.add_sheet(parse_stylesheet(&style_text(&d, d.find("style").expect("style"))));
+        e.generate_pseudo(&mut d);
+        let m = e.compute(&d);
+        fill_generated_content(&mut d, &m);
+        let p = d.find("p").expect("p");
+        let kids = &d.get(p).children;
+        let first = kids[0];
+        assert_eq!(d.tag(first), Some(PSEUDO_BEFORE));
+        assert_eq!(m.get(first).map(|s| s.color), Some(Color::rgb(255, 0, 0)));
+        let mut t = String::new();
+        d.text_content(p, &mut t);
+        assert_eq!(t.replace('\n', ""), "\u{AB}hi! end");
+        assert_eq!(css_unescape("\\201C x\\\"\\41"), "\u{201C}x\"A");
+        // li::before { content: none } → no box; :first-child still sees the real first child
+        let li = d.find("li").expect("li");
+        let gen = d.get(li).children[0];
+        assert_eq!(m.get(gen).map(|s| s.display), Some(Display::None));
     }
 }

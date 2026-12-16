@@ -14,6 +14,9 @@ pub use alnilam_layout::SharedStr;
 use alnilam_layout::{Fragment, Rect};
 pub use alnilam_text::FontSet;
 
+/// Horizontal shear of synthesized oblique text (tan 12°).
+const OBLIQUE_SKEW: f32 = 0.2126;
+
 /// Decoded images by `<img>` node.
 pub type ImageMap = HashMap<NodeId, Arc<Image>>;
 
@@ -35,6 +38,8 @@ pub enum DisplayItem {
         text: SharedStr,
         size: f32,
         bold: bool,
+        /// draw with a synthetic oblique skew
+        italic: bool,
         mono: bool,
         color: Color,
         rtl: bool,
@@ -97,6 +102,7 @@ pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> 
                 text,
                 font_size,
                 bold,
+                italic,
                 mono,
                 color,
                 rtl,
@@ -110,6 +116,7 @@ pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> 
                         text: text.clone(),
                         size: *font_size,
                         bold: *bold,
+                        italic: *italic,
                         mono: *mono,
                         color: *color,
                         rtl: *rtl,
@@ -318,6 +325,7 @@ impl Band<'_> {
                 text,
                 size,
                 bold,
+                italic,
                 mono,
                 color,
                 rtl,
@@ -370,6 +378,21 @@ impl Band<'_> {
                     for row in 0..m.height {
                         let py = gy + row as i32;
                         if py < self.y0 as i32 || py >= self.y1 as i32 {
+                            continue;
+                        }
+                        if *italic {
+                            // synthetic oblique: shear rows by ~12° around the baseline, splitting
+                            // coverage between two pixels for the fractional part
+                            let shift = (baseline - py as f32 - 0.5) * OBLIQUE_SKEW;
+                            let (si, sf) = (shift.floor() as i32, shift - shift.floor());
+                            for col in 0..m.width {
+                                let cov = bmp[row * m.width + col] as f32;
+                                if cov > 0.0 {
+                                    let px = gx + col as i32 + si;
+                                    self.blend(px, py, *color, (cov * (1.0 - sf)).round() as u8);
+                                    self.blend(px + 1, py, *color, (cov * sf).round() as u8);
+                                }
+                            }
                             continue;
                         }
                         for col in 0..m.width {
@@ -549,6 +572,7 @@ mod tests {
                 text: "سلام".into(),
                 size: 24.0,
                 bold: false,
+                italic: false,
                 mono: false,
                 color: Color::BLACK,
                 rtl: true,
@@ -558,5 +582,46 @@ mod tests {
         );
         let dark = c.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] < 128).count();
         assert!(dark > 40, "glyphs rasterized: {dark} dark pixels");
+    }
+
+    #[test]
+    fn synthetic_oblique_leans_right() {
+        let fonts = FontSet::embedded().expect("font");
+        let ink_x = |italic: bool| {
+            let mut c = Canvas::new(80, 80, Color::WHITE);
+            c.paint(
+                &[DisplayItem::Text {
+                    x: 20.0,
+                    y: 4.0,
+                    text: "l".into(),
+                    size: 60.0,
+                    bold: false,
+                    italic,
+                    mono: false,
+                    color: Color::BLACK,
+                    rtl: false,
+                    underline: false,
+                }],
+                Some(&fonts),
+            );
+            let px = |x: u32, y: u32| c.pixels[(y as usize * 80 + x as usize) * 4];
+            let mean = |rows: std::ops::Range<u32>| {
+                let (mut sx, mut n) = (0u64, 0u64);
+                for y in rows {
+                    for x in 0..80 {
+                        if px(x, y) < 128 {
+                            sx += x as u64;
+                            n += 1;
+                        }
+                    }
+                }
+                sx as f32 / n.max(1) as f32
+            };
+            (mean(10..30), mean(45..60))
+        };
+        let (top, bottom) = ink_x(false);
+        assert!((top - bottom).abs() < 1.5, "upright stem: {top} vs {bottom}");
+        let (top, bottom) = ink_x(true);
+        assert!(top > bottom + 3.0, "oblique stem leans right: {top} vs {bottom}");
     }
 }

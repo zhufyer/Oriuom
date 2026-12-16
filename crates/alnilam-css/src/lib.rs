@@ -185,6 +185,10 @@ impl AttrSelector {
 /// Supported pseudo-classes. `:nth-*(an+b)` is stored as `(a, b)`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PseudoClass {
+    /// `::before` pseudo-element (matches the generated child, see alnilam-style)
+    Before,
+    /// `::after` pseudo-element
+    After,
     Hover,
     FirstChild,
     LastChild,
@@ -971,7 +975,15 @@ fn parse_compound(t: &str) -> Option<Compound> {
             }
             ':' => {
                 if b[i + 1..].starts_with(':') {
-                    return None; // pseudo-elements (::before, ::marker …) unsupported → selector dropped
+                    // only ::before / ::after are supported; other pseudo-elements drop the selector
+                    let (name, e) = read_ident(b, i + 2);
+                    c.pseudos.push(match name.to_ascii_lowercase().as_str() {
+                        "before" => PseudoClass::Before,
+                        "after" => PseudoClass::After,
+                        _ => return None,
+                    });
+                    i = e;
+                    continue;
                 }
                 let (name, e) = read_ident(b, i + 1);
                 let name = name.to_ascii_lowercase();
@@ -998,7 +1010,9 @@ fn parse_compound(t: &str) -> Option<Compound> {
                     ("empty", None) => PseudoClass::Empty,
                     ("link" | "any-link", None) => PseudoClass::Link,
                     // legacy single-colon pseudo-elements
-                    ("before" | "after" | "first-line" | "first-letter", None) => return None,
+                    ("before", None) => PseudoClass::Before,
+                    ("after", None) => PseudoClass::After,
+                    ("first-line" | "first-letter", None) => return None,
                     (
                         "visited" | "active" | "focus" | "focus-within" | "focus-visible" | "checked" | "disabled" | "target" | "indeterminate"
                         | "placeholder-shown" | "invalid" | "required" | "read-only" | "autofill" | "-webkit-autofill" | "fullscreen" | "modal"
@@ -1828,7 +1842,10 @@ mod tests {
         assert_eq!(parse_nth("-n+3"), Some((-1, 3)));
         assert!(PseudoClass::nth_matches(-1, 3, 2) && !PseudoClass::nth_matches(-1, 3, 4));
         assert!(PseudoClass::nth_matches(2, 0, 4) && !PseudoClass::nth_matches(2, 0, 3));
-        assert!(parse_selector("a::before").is_none());
+        assert!(parse_selector("a::marker").is_none());
+        let sel = parse_selector("a.x::before").expect("::before parses");
+        assert!(sel.parts[0].0.pseudos.contains(&PseudoClass::Before));
+        assert!(parse_selector("p:after").expect(":after").parts[0].0.pseudos.contains(&PseudoClass::After));
         let sib = parse_selector("h2 + p ~ ul > li:not(.x, #y)").expect("siblings");
         assert_eq!(sib.parts[2].1, Some(Combinator::NextSibling));
         assert_eq!(sib.parts[1].1, Some(Combinator::SubsequentSibling));
@@ -1880,12 +1897,13 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(s.rules.len(), 4, "{sels:?}");
+        assert_eq!(s.rules.len(), 5, "{sels:?}");
         assert_eq!(s.rules[0].declarations.len(), 1, "background: url() alone sets no color");
         assert_eq!(s.rules[0].declarations[0].value, vec![Value::Color(Color::rgb(255, 0, 0))]);
         assert_eq!(s.rules[1].selectors[0].parts[0].0.classes, vec!["f".to_owned()]);
-        assert!(s.rules[2].declarations[0].important);
-        let root = &s.rules[3].declarations;
+        assert!(s.rules[2].selectors[0].parts[0].0.pseudos.contains(&PseudoClass::Before), "b::before kept");
+        assert!(s.rules[3].declarations[0].important);
+        let root = &s.rules[4].declarations;
         assert!(root[0].is_custom() && root[0].raw.as_deref() == Some("10px"));
     }
 

@@ -103,6 +103,20 @@ impl Document {
         }
     }
 
+    /// Insert a new node as child number `index` of `parent` (clamped); returns its id.
+    pub fn insert_child(&mut self, parent: NodeId, index: usize, data: NodeData) -> NodeId {
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(Node {
+            data,
+            parent: Some(parent),
+            children: Vec::new(),
+        });
+        let kids = &mut self.nodes[parent.idx()].children;
+        let at = index.min(kids.len());
+        kids.insert(at, id);
+        id
+    }
+
     pub fn tag(&self, id: NodeId) -> Option<&str> {
         self.element(id).map(|e| e.name.as_str())
     }

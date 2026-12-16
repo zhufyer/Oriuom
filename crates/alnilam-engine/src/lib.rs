@@ -230,7 +230,7 @@ impl Engine {
 
         // --- preload scanner + parse, overlapped
         let s = Instant::now();
-        let (dom, mut fetched, base, parse_time) = if self.load_resources && base.is_some() {
+        let (mut dom, mut fetched, base, parse_time) = if self.load_resources && base.is_some() {
             let found = preload_scan(html);
             let doc_base = resolve_base(&base, &found);
             let css_urls: Vec<Url> = found.styles.iter().filter_map(|h| doc_base.as_ref()?.join(h).ok()).collect();
@@ -414,7 +414,9 @@ impl Engine {
         for sheet in sheets {
             eng.add_sheet(sheet);
         }
+        eng.generate_pseudo(&mut dom);
         let styles = eng.compute(&dom);
+        alnilam_style::fill_generated_content(&mut dom, &styles);
         t.style = s.elapsed();
 
         // --- layout

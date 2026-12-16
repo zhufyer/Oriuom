@@ -123,6 +123,8 @@ pub enum Fragment {
         text: SharedStr,
         font_size: f32,
         bold: bool,
+        /// synthesized oblique when no italic face is available
+        italic: bool,
         mono: bool,
         color: Color,
         width: f32,
@@ -746,6 +748,8 @@ impl<'a> Ctx<'a> {
         } else {
             None
         };
+        let own_floats = saved_floats.is_none();
+        let float_mark = self.float_frags.len();
         let clip_index = if s.overflow_hidden {
             self.out.push(Fragment::ClipStart { rect: Rect::default() });
             Some(self.out.len() - 1)
@@ -769,6 +773,7 @@ impl<'a> Ctx<'a> {
                     text: SharedStr::from(text),
                     font_size: fs,
                     bold: s.bold,
+                    italic: false,
                     mono: false,
                     color: s.color,
                     width: w,
@@ -889,6 +894,11 @@ impl<'a> Ctx<'a> {
         };
         if let Fragment::Box { border_box, .. } = &mut self.out[frag_index] {
             *border_box = rect;
+        }
+        if positioned && !is_root && own_floats && self.float_frags.len() > float_mark {
+            // a positioned box paints as a unit: floats inside it stay in its layer
+            let f = self.float_frags.split_off(float_mark);
+            self.out.extend(f);
         }
         if positioned || is_root {
             // this box is the containing block of absolutely positioned descendants: its padding box
@@ -1796,6 +1806,7 @@ impl<'a> Ctx<'a> {
                             text: SharedStr::new(&run_text, a, b),
                             font_size: fs,
                             bold: it.style.bold,
+                            italic: it.style.italic,
                             mono: it.style.monospace,
                             color: it.style.color,
                             width: it.width,
@@ -2791,5 +2802,19 @@ mod tests {
         assert!(pos(16.0) < pos(18.0), "negative z below in-flow content");
         assert!(pos(18.0) < pos(17.0), "positioned (z auto) above in-flow content");
         assert!(pos(17.0) < pos(15.0), "z-index 5 on top");
+    }
+
+    #[test]
+    fn float_inside_positioned_paints_above_its_background() {
+        let html = "<body style='margin:0'><div style='position:relative;background:white;width:300px'>\
+            <div style='float:right;width:21px;height:21px;background:red'></div><p>text</p></div>";
+        let r = run(html, 400.0);
+        let pos = |w: f32| {
+            r.fragments
+                .iter()
+                .position(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == w))
+                .expect("box")
+        };
+        assert!(pos(300.0) < pos(21.0), "float paints after the positioned container's background");
     }
 }
