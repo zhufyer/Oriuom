@@ -1,0 +1,632 @@
+//! Alnilam — the rendering engine behind the Oriuom browser.
+//!
+//! Pipeline: (network) → HTML → DOM → Style → Layout → Display List → Raster.
+//! Each stage is timed so every change can be measured against the performance budget.
+//!
+//! Resource loading (`Engine::load_url`, and `Engine::load` for local files):
+//! * the document is fetched with `alnilam-net` (TLS, redirects, compression, charset detection)
+//! * a **preload scanner** tokenizes the raw HTML for `<base>`, `<link rel=stylesheet>` and `<img>`
+//!   and starts fetching them on worker threads *while* the DOM is being built
+//! * stylesheets are applied in document order together with `<style>` blocks; `@import` is followed
+//!   (depth ≤ 4); `<link media>` is honoured
+//! * images are fetched in parallel and decoded in parallel (rayon)
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub use alnilam_css::MediaEnv;
+use alnilam_css::{parse_media_query_list, parse_stylesheet, MediaQueryList, Stylesheet};
+pub use alnilam_dom::{Document, NodeId};
+pub use alnilam_layout::{ApproxMetrics, FontMetrics, Fragment, IntrinsicSizes};
+pub use alnilam_net::{Client, Response, Url};
+pub use alnilam_paint::{Canvas, DisplayItem, FontSet, Image, ImageMap};
+use alnilam_style::{style_text, StyleEngine, StyleMap};
+
+pub const ENGINE_NAME: &str = "Alnilam";
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Hard ceiling for rasterized page height (memory safety: 900 × 60000 × 4 B ≈ 216 MB).
+pub const MAX_CANVAS_HEIGHT: usize = 60_000;
+
+#[derive(Debug, Default, Clone)]
+pub struct Timings {
+    /// Fetching the HTML document (network or disk).
+    pub net_html: Duration,
+    pub parse: Duration,
+    /// Time spent waiting for subresources after parsing finished (fetches overlap the parse).
+    pub net_resources: Duration,
+    /// Parsing stylesheets (external + `<style>`).
+    pub css: Duration,
+    /// Parallel image decode.
+    pub images: Duration,
+    pub style: Duration,
+    pub layout: Duration,
+    pub display_list: Duration,
+    pub raster: Duration,
+}
+
+impl Timings {
+    pub fn total(&self) -> Duration {
+        self.net_html + self.parse + self.net_resources + self.css + self.images + self.style + self.layout + self.display_list + self.raster
+    }
+}
+
+/// What the loader fetched.
+#[derive(Debug, Default, Clone)]
+pub struct LoadStats {
+    pub url: Option<String>,
+    pub encoding: &'static str,
+    pub html_bytes: usize,
+    pub stylesheets: usize,
+    pub css_bytes: usize,
+    pub css_rules: usize,
+    pub images_found: usize,
+    pub images_loaded: usize,
+    pub image_bytes: usize,
+    /// Resources the preload scanner discovered before the DOM was built.
+    pub preloaded: usize,
+    pub errors: Vec<String>,
+}
+
+pub struct Page {
+    pub dom: Document,
+    pub styles: StyleMap,
+    pub fragments: Vec<Fragment>,
+    pub display_list: Vec<DisplayItem>,
+    pub images: ImageMap,
+    pub content_height: f32,
+    pub timings: Timings,
+    pub stats: LoadStats,
+}
+
+pub struct Engine {
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    /// `prefers-color-scheme: dark`
+    pub dark: bool,
+    /// `id` of the element treated as hovered (`:hover` matches it and its ancestors).
+    pub hover_id: Option<String>,
+    /// Directory relative URLs of a local document resolve against.
+    pub base_dir: Option<PathBuf>,
+    pub fonts: Option<FontSet>,
+    /// Network client (shared cache and connection pool).
+    pub client: Arc<Client>,
+    /// Load subresources (stylesheets, images). Off for headless tests.
+    pub load_resources: bool,
+}
+
+/// Subresources found by the preload scanner.
+#[derive(Debug, Default)]
+struct Discovered {
+    base: Option<String>,
+    styles: Vec<String>,
+    images: Vec<String>,
+}
+
+/// Preload scanner: a token-level pass over raw HTML that finds subresources without building a DOM.
+fn preload_scan(html: &str) -> Discovered {
+    let mut d = Discovered::default();
+    let mut in_template = 0;
+    for tok in alnilam_html::Tokenizer::new(html) {
+        match tok {
+            alnilam_html::Token::StartTag { name, attrs, .. } => {
+                let attr = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim().to_owned());
+                match name.as_str() {
+                    "template" => in_template += 1,
+                    _ if in_template > 0 => {}
+                    "base" if d.base.is_none() => d.base = attr("href"),
+                    "link" => {
+                        if is_stylesheet_link(attr("rel").as_deref()) {
+                            if let Some(h) = attr("href") {
+                                d.styles.push(h);
+                            }
+                        }
+                    }
+                    "img" => {
+                        if let Some(s) = attr("src").filter(|s| !s.is_empty() && !s.starts_with("data:")) {
+                            d.images.push(s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            alnilam_html::Token::EndTag { name } if name == "template" => in_template = (in_template - 1).max(0),
+            _ => {}
+        }
+    }
+    d
+}
+
+fn is_stylesheet_link(rel: Option<&str>) -> bool {
+    rel.is_some_and(|r| {
+        let r = r.to_ascii_lowercase();
+        r.split_ascii_whitespace().any(|t| t == "stylesheet") && !r.split_ascii_whitespace().any(|t| t == "alternate")
+    })
+}
+
+/// Fetched subresource bodies by absolute URL.
+type Fetched = HashMap<String, Arc<Response>>;
+
+impl Engine {
+    pub fn new(viewport_width: f32) -> Self {
+        Engine {
+            viewport_width,
+            viewport_height: 768.0,
+            dark: false,
+            hover_id: None,
+            base_dir: None,
+            fonts: FontSet::system().ok(),
+            client: Arc::new(Client::new()),
+            load_resources: true,
+        }
+    }
+
+    /// Engine without fonts (greeked text) — deterministic and fast for tests.
+    pub fn headless(viewport_width: f32) -> Self {
+        Engine {
+            fonts: None,
+            ..Self::new(viewport_width)
+        }
+    }
+
+    fn media_env(&self) -> MediaEnv {
+        MediaEnv {
+            width: self.viewport_width,
+            height: self.viewport_height,
+            dark: self.dark,
+        }
+    }
+
+    /// Fetch a page over the network (or `file://`) and run the whole pipeline up to the display list.
+    pub fn load_url(&self, url: &str) -> Result<Page, String> {
+        let s = Instant::now();
+        let resp = self.client.get(url).map_err(|e| format!("{url}: {e}"))?;
+        if !resp.is_success() {
+            return Err(format!("{url}: HTTP {}", resp.status));
+        }
+        let (html, encoding) = resp.html_text();
+        let net = s.elapsed();
+        let mut page = self.load_document(&html, Some(resp.url.clone()));
+        page.timings.net_html = net;
+        page.stats.url = Some(resp.url.to_string());
+        page.stats.encoding = encoding;
+        page.stats.html_bytes = resp.body.len();
+        Ok(page)
+    }
+
+    /// Run the pipeline on an HTML string; relative URLs resolve against `base_dir` (local files).
+    pub fn load(&self, html: &str) -> Page {
+        let base = self.base_dir.as_deref().and_then(dir_url);
+        self.load_document(html, base)
+    }
+
+    fn fetch_all(&self, urls: &[Url], workers: usize) -> Fetched {
+        let mut out = Fetched::new();
+        let todo: Vec<Url> = urls.iter().filter(|u| u.scheme() != "data").cloned().collect();
+        for (u, r) in todo.iter().zip(self.client.fetch_many(&todo, workers)) {
+            if let Ok(r) = r {
+                out.insert(u.to_string(), r);
+            }
+        }
+        out
+    }
+
+    fn load_document(&self, html: &str, base: Option<Url>) -> Page {
+        let mut t = Timings::default();
+        let mut stats = LoadStats {
+            encoding: "UTF-8",
+            html_bytes: html.len(),
+            ..LoadStats::default()
+        };
+        let resolve_base = |b: &Option<Url>, d: &Discovered| -> Option<Url> {
+            match (b, &d.base) {
+                (Some(b), Some(h)) => b.join(h).ok().or_else(|| Some(b.clone())),
+                (b, _) => b.clone(),
+            }
+        };
+
+        // --- preload scanner + parse, overlapped
+        let s = Instant::now();
+        let (dom, mut fetched, base, parse_time) = if self.load_resources && base.is_some() {
+            let found = preload_scan(html);
+            let doc_base = resolve_base(&base, &found);
+            let css_urls: Vec<Url> = found.styles.iter().filter_map(|h| doc_base.as_ref()?.join(h).ok()).collect();
+            let img_urls: Vec<Url> = found.images.iter().filter_map(|h| doc_base.as_ref()?.join(h).ok()).collect();
+            stats.preloaded = css_urls.len() + img_urls.len();
+            std::thread::scope(|sc| {
+                let css = sc.spawn(|| self.fetch_all(&css_urls, 6));
+                let imgs = sc.spawn(|| self.fetch_all(&img_urls, 8));
+                let ps = Instant::now();
+                let dom = Document::parse(html);
+                let parse_time = ps.elapsed();
+                let mut fetched = css.join().unwrap_or_default();
+                fetched.extend(imgs.join().unwrap_or_default());
+                (dom, fetched, doc_base, parse_time)
+            })
+        } else {
+            let ps = Instant::now();
+            let dom = Document::parse(html);
+            (dom, Fetched::new(), base, ps.elapsed())
+        };
+        t.parse = parse_time;
+        t.net_resources = s.elapsed().saturating_sub(parse_time);
+
+        // --- stylesheets in document order
+        let s = Instant::now();
+        let mut sheets: Vec<Stylesheet> = Vec::new();
+        let env = self.media_env();
+        let mut css_net = Duration::ZERO;
+        for i in 0..dom.nodes.len() {
+            let id = NodeId(i as u32);
+            let Some(e) = dom.element(id) else { continue };
+            match e.name.as_str() {
+                "style" => {
+                    if e.attr("media").is_some_and(|m| !parse_media_query_list(m).matches(&env)) {
+                        continue;
+                    }
+                    let text = style_text(&dom, id);
+                    stats.css_bytes += text.len();
+                    let sheet = parse_stylesheet(&text);
+                    self.push_with_imports(sheet, base.as_ref(), None, 0, &mut sheets, &mut fetched, &mut stats, &mut css_net);
+                }
+                "link" if self.load_resources && is_stylesheet_link(e.attr("rel")) => {
+                    let media = e.attr("media").map(parse_media_query_list);
+                    if media.as_ref().is_some_and(|m| !m.matches(&env)) {
+                        continue;
+                    }
+                    let Some(url) = e.attr("href").and_then(|h| base.as_ref()?.join(h.trim()).ok()) else {
+                        continue;
+                    };
+                    let ns = Instant::now();
+                    let resp = self.get_cached(&url, &mut fetched);
+                    css_net += ns.elapsed();
+                    match resp {
+                        Some(r) if r.is_success() => {
+                            let text = r.css_text();
+                            stats.css_bytes += text.len();
+                            stats.stylesheets += 1;
+                            let sheet = parse_stylesheet(&text);
+                            self.push_with_imports(sheet, Some(&r.url), media, 0, &mut sheets, &mut fetched, &mut stats, &mut css_net);
+                        }
+                        Some(r) => stats.errors.push(format!("{url}: HTTP {}", r.status)),
+                        None => stats.errors.push(format!("{url}: fetch failed")),
+                    }
+                }
+                _ => {}
+            }
+        }
+        stats.css_rules = sheets.iter().map(|s| s.rules.len()).sum();
+        t.css = s.elapsed().saturating_sub(css_net);
+        t.net_resources += css_net;
+
+        // --- images: fetch what the scanner missed, then decode in parallel
+        let s = Instant::now();
+        let mut img_nodes: Vec<(NodeId, String)> = Vec::new();
+        for i in 0..dom.nodes.len() {
+            let id = NodeId(i as u32);
+            let Some(src) = dom.element(id).filter(|e| e.name == "img").and_then(|e| e.attr("src")) else {
+                continue;
+            };
+            let src = src.trim();
+            if src.is_empty() {
+                continue;
+            }
+            stats.images_found += 1;
+            img_nodes.push((id, src.to_owned()));
+        }
+        let mut inputs: Vec<(NodeId, Vec<u8>)> = Vec::new();
+        let mut missing: Vec<Url> = Vec::new();
+        let mut resolved: Vec<(NodeId, Option<Url>, String)> = Vec::new();
+        for (id, src) in img_nodes {
+            if src.starts_with("data:") {
+                if let Some(b) = alnilam_image::data_url_bytes(&src) {
+                    inputs.push((id, b));
+                }
+                continue;
+            }
+            let url = match &base {
+                Some(b) => b.join(&src).ok(),
+                None => None,
+            };
+            if let Some(u) = &url {
+                if self.load_resources && !fetched.contains_key(u.as_str()) {
+                    missing.push(u.clone());
+                }
+            }
+            resolved.push((id, url, src));
+        }
+        let net_s = Instant::now();
+        if !missing.is_empty() {
+            missing.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            missing.dedup();
+            fetched.extend(self.fetch_all(&missing, 8));
+        }
+        let img_net = net_s.elapsed();
+        let mut names: HashMap<NodeId, String> = HashMap::new();
+        for (id, url, src) in resolved {
+            let bytes = match &url {
+                Some(u) => match fetched.get(u.as_str()) {
+                    Some(r) if r.is_success() => Some(r.body.clone()),
+                    Some(r) => {
+                        stats.errors.push(format!("image {u}: HTTP {}", r.status));
+                        None
+                    }
+                    None => {
+                        if self.load_resources {
+                            stats.errors.push(format!("image {u}: fetch failed"));
+                        }
+                        None
+                    }
+                },
+                None => fetch_local(&src, self.base_dir.as_deref()),
+            };
+            names.insert(id, src);
+            if let Some(b) = bytes {
+                stats.image_bytes += b.len();
+                inputs.push((id, b));
+            }
+        }
+        let mut images = ImageMap::new();
+        for (id, r) in alnilam_image::decode_batch(inputs) {
+            match r {
+                Ok(img) => {
+                    images.insert(id, Arc::new(img));
+                }
+                Err(e) => stats
+                    .errors
+                    .push(format!("image {}: {e:?}", names.get(&id).map(String::as_str).unwrap_or("data:"))),
+            }
+        }
+        stats.images_loaded = images.len();
+        let intrinsic: IntrinsicSizes = images.iter().map(|(&id, img)| (id, (img.width as f32, img.height as f32))).collect();
+        t.images = s.elapsed().saturating_sub(img_net);
+        t.net_resources += img_net;
+
+        // --- style
+        let s = Instant::now();
+        let mut eng = StyleEngine::default();
+        eng.media = env;
+        if let Some(hid) = &self.hover_id {
+            eng.hover = (0..dom.nodes.len() as u32)
+                .map(NodeId)
+                .find(|&n| dom.element(n).and_then(|e| e.id()) == Some(hid.as_str()));
+        }
+        for sheet in sheets {
+            eng.add_sheet(sheet);
+        }
+        let styles = eng.compute(&dom);
+        t.style = s.elapsed();
+
+        // --- layout
+        let s = Instant::now();
+        let fm: &dyn FontMetrics = match &self.fonts {
+            Some(f) => f,
+            None => &ApproxMetrics,
+        };
+        let lr = alnilam_layout::layout_with_images(&dom, &styles, self.viewport_width, fm, &intrinsic);
+        t.layout = s.elapsed();
+
+        let s = Instant::now();
+        let display_list = alnilam_paint::build_display_list_with_images(&lr.fragments, &images);
+        t.display_list = s.elapsed();
+
+        Page {
+            dom,
+            styles,
+            fragments: lr.fragments,
+            display_list,
+            images,
+            content_height: lr.content_height,
+            timings: t,
+            stats,
+        }
+    }
+
+    fn get_cached(&self, url: &Url, fetched: &mut Fetched) -> Option<Arc<Response>> {
+        if let Some(r) = fetched.get(url.as_str()) {
+            return Some(Arc::clone(r));
+        }
+        let r = self.client.get_url(url).ok()?;
+        fetched.insert(url.to_string(), Arc::clone(&r));
+        Some(r)
+    }
+
+    /// Append `sheet` after the sheets it `@import`s (fetched recursively, depth ≤ 4).
+    #[allow(clippy::too_many_arguments)]
+    fn push_with_imports(
+        &self,
+        mut sheet: Stylesheet,
+        base: Option<&Url>,
+        media: Option<MediaQueryList>,
+        depth: u32,
+        out: &mut Vec<Stylesheet>,
+        fetched: &mut Fetched,
+        stats: &mut LoadStats,
+        css_net: &mut Duration,
+    ) {
+        if self.load_resources && depth < 4 {
+            let imports = std::mem::take(&mut sheet.imports);
+            let urls: Vec<(Url, Option<MediaQueryList>)> = imports.into_iter().filter_map(|(u, m)| Some((base?.join(&u).ok()?, m))).collect();
+            let ns = Instant::now();
+            let todo: Vec<Url> = urls.iter().map(|u| u.0.clone()).filter(|u| !fetched.contains_key(u.as_str())).collect();
+            fetched.extend(self.fetch_all(&todo, 6));
+            *css_net += ns.elapsed();
+            for (u, m) in urls {
+                let env = self.media_env();
+                if m.as_ref().is_some_and(|m| !m.matches(&env)) {
+                    continue;
+                }
+                let Some(r) = fetched.get(u.as_str()).cloned() else {
+                    stats.errors.push(format!("{u}: @import failed"));
+                    continue;
+                };
+                if !r.is_success() {
+                    continue;
+                }
+                let text = r.css_text();
+                stats.css_bytes += text.len();
+                stats.stylesheets += 1;
+                let child = parse_stylesheet(&text);
+                let m = merge_media(media.clone(), m);
+                self.push_with_imports(child, Some(&r.url), m, depth + 1, out, fetched, stats, css_net);
+            }
+        }
+        if let Some(m) = media {
+            for r in &mut sheet.rules {
+                r.media = Some(match r.media.take() {
+                    None => m.clone(),
+                    Some(inner) => {
+                        let mut q = m.0.clone();
+                        // conjunction approximation: both lists must match → keep the inner list and the outer
+                        for (a, b) in q.iter_mut().zip(inner.0.iter()) {
+                            a.features.extend(b.features.iter().cloned());
+                        }
+                        MediaQueryList(q)
+                    }
+                });
+            }
+        }
+        out.push(sheet);
+    }
+
+    /// Rasterize a page into a canvas (height clamped to `max_h`, and to [`MAX_CANVAS_HEIGHT`]).
+    pub fn raster(&self, page: &mut Page, max_h: usize) -> Canvas {
+        let s = Instant::now();
+        let h = (page.content_height.ceil() as usize).clamp(1, max_h.clamp(1, MAX_CANVAS_HEIGHT));
+        // canvas background: the root / body background propagates to the whole canvas (CSS 2.1 §14.2)
+        let bg = canvas_background(page).unwrap_or(alnilam_css::Color::WHITE);
+        let mut c = Canvas::new(self.viewport_width as usize, h, bg);
+        c.paint(&page.display_list, self.fonts.as_ref());
+        page.timings.raster = s.elapsed();
+        c
+    }
+}
+
+/// Decode HTML bytes from disk (BOM / `<meta charset>` / UTF-8).
+pub fn decode_html(bytes: &[u8]) -> String {
+    alnilam_net::decode_html(bytes, None).0
+}
+
+fn merge_media(a: Option<MediaQueryList>, b: Option<MediaQueryList>) -> Option<MediaQueryList> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(mut a), Some(b)) => {
+            for (x, y) in a.0.iter_mut().zip(b.0.iter()) {
+                x.features.extend(y.features.iter().cloned());
+            }
+            Some(a)
+        }
+    }
+}
+
+fn dir_url(dir: &Path) -> Option<Url> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(dir)
+    };
+    Url::from_directory_path(abs).ok()
+}
+
+fn canvas_background(page: &Page) -> Option<alnilam_css::Color> {
+    ["html", "body"]
+        .iter()
+        .find_map(|t| page.dom.find(t).and_then(|n| page.styles.get(n)).map(|s| s.background).filter(|c| c.a > 0))
+}
+
+/// Resolve an image URL to bytes without a base URL: `data:` URLs and local paths.
+fn fetch_local(src: &str, base: Option<&Path>) -> Option<Vec<u8>> {
+    if src.starts_with("data:") {
+        return alnilam_image::data_url_bytes(src);
+    }
+    if src.contains("://") && !src.starts_with("file://") {
+        return None;
+    }
+    let path = src.strip_prefix("file://").unwrap_or(src);
+    let p = Path::new(path);
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.map(|b| b.join(p)).unwrap_or_else(|| p.to_path_buf())
+    };
+    std::fs::read(full).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_decoded_and_drawn() {
+        // 1x1 red PNG as data: URL, stretched to 20x10
+        let png = alnilam_paint::encode_png(1, 1, &[255, 0, 0, 255]);
+        let b64 = alnilam_net::base64_encode(&png);
+        let e = Engine::headless(100.0);
+        let mut p = e.load(&format!(
+            "<body style='margin:0'><img width=20 height=10 src='data:image/png;base64,{b64}'><img src='missing.png'>"
+        ));
+        assert_eq!(p.images.len(), 1);
+        assert!(p
+            .display_list
+            .iter()
+            .any(|d| matches!(d, DisplayItem::Image { rect, .. } if rect.w == 20.0 && rect.h == 10.0)));
+        let c = e.raster(&mut p, 100);
+        // image sits on the baseline of the line's strut, so sample its middle
+        let i = (8 * 100 + 5) * 4;
+        assert_eq!(&c.pixels[i..i + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn dark_media_sets_canvas() {
+        let mut e = Engine::headless(300.0);
+        e.dark = true;
+        let html = "<style>@media (prefers-color-scheme: dark){body{background:#000}}</style><p>x";
+        let mut p = e.load(html);
+        let c = e.raster(&mut p, 100);
+        assert_eq!(&c.pixels[0..3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn end_to_end() {
+        let e = Engine::headless(400.0);
+        let mut p = e.load("<h1 style='background:#3D7BFF'>Alnilam</h1><p>fast</p>");
+        assert!(p.display_list.iter().any(|d| matches!(d, DisplayItem::Solid { .. })));
+        let c = e.raster(&mut p, 2000);
+        assert!(c.height > 50);
+    }
+
+    #[test]
+    fn preload_scanner_finds_resources() {
+        let d = preload_scan(
+            r#"<base href="https://x.test/a/"><link rel="stylesheet" href="s.css"><link rel="alternate stylesheet" href="alt.css"><link rel=icon href=i.ico><template><img src=t.png></template><img src="p.png"><img src="data:image/png;base64,AA">"#,
+        );
+        assert_eq!(d.base.as_deref(), Some("https://x.test/a/"));
+        assert_eq!(d.styles, vec!["s.css".to_owned()]);
+        assert_eq!(d.images, vec!["p.png".to_owned()]);
+    }
+
+    #[test]
+    fn local_page_with_external_css_import_and_base() {
+        // a page on disk with <link>, @import and an image — loaded through file:// URLs
+        let dir = std::env::temp_dir().join(format!("alnilam-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("css"));
+        let png = alnilam_paint::encode_png(2, 2, &[0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
+        let ok = std::fs::write(dir.join("css/base.css"), "@import url(more.css); p { color: #ff0000 }").is_ok()
+            && std::fs::write(dir.join("css/more.css"), "h1 { font-size: 40px } p { margin: 0 }").is_ok()
+            && std::fs::write(dir.join("blue.png"), &png).is_ok();
+        assert!(ok);
+        let mut e = Engine::headless(300.0);
+        e.base_dir = Some(dir.clone());
+        let p =
+            e.load(r#"<link rel=stylesheet href="css/base.css"><link rel=stylesheet media=print href="css/more.css"><h1>T</h1><p>x</p><img src="blue.png">"#);
+        let s = |t: &str| p.dom.find(t).and_then(|n| p.styles.get(n)).cloned();
+        assert_eq!(s("h1").map(|s| s.font_size), Some(40.0), "@import applied");
+        assert_eq!(s("p").map(|s| s.color), Some(alnilam_css::Color::rgb(255, 0, 0)));
+        assert_eq!(p.stats.stylesheets, 2, "print sheet skipped");
+        assert_eq!(p.images.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

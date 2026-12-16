@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 200" width="720" height="200" role="img" aria-label="Oriuom browser">
+  <defs><linearGradient id="r" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#3D7BFF"/><stop offset="1" stop-color="#9F8BFF"/></linearGradient>
+  <radialGradient id="h" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#F4F6FF" stop-opacity=".9"/><stop offset="1" stop-color="#3D7BFF" stop-opacity="0"/></radialGradient></defs>
+  <rect width="720" height="200" rx="28" fill="#0B1026"/>
+  <g transform="translate(36 28) scale(0.56)">
+    <circle cx="128" cy="128" r="84" fill="none" stroke="url(#r)" stroke-width="14"/>
+    <line x1="76" y1="168" x2="180" y2="88" stroke="#7FB2FF" stroke-opacity=".35" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="128" cy="128" r="34" fill="url(#h)"/>
+    <circle cx="80" cy="165" r="11" fill="#BFD6FF"/><circle cx="128" cy="128" r="16" fill="#fff"/><circle cx="176" cy="91" r="11" fill="#BFD6FF"/>
+  </g>
+  <text x="210" y="112" font-family="Inter, 'DejaVu Sans', sans-serif" font-size="76" font-weight="700" fill="#F4F6FF" letter-spacing="2">Oriuom</text>
+  <text x="214" y="152" font-family="Inter, 'DejaVu Sans', sans-serif" font-size="22" fill="#7FB2FF">Light on the machine. Fast on the web.</text>
+</svg>

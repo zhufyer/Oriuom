@@ -1,0 +1,11 @@
+[package]
+name = "alnilam-css"
+description = "پارسر CSS و cascade (فاز ۱)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]

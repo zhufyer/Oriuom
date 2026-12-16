@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oriuom · Alnilam engine: light on the machine, fast on the web</title>
+<meta name="description" content="Oriuom is an independent web browser written in Rust. Its engine, Alnilam, treats Persian and right-to-left text as first-class. Version 0.3.0 engine preview.">
+<meta name="theme-color" content="#0B1026">
+<meta property="og:title" content="Oriuom · Alnilam engine">
+<meta property="og:description" content="Light on the machine. Fast on the web. An independent browser engine in Rust, Persian/RTL first.">
+<meta property="og:image" content="https://zhufyer.github.io/Oriuom/assets/brand/oriuom-mark-512.png">
+<meta property="og:url" content="https://zhufyer.github.io/Oriuom/">
+<link rel="icon" type="image/svg+xml" href="assets/brand/oriuom-mark.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
+<style>
+@font-face{font-family:Vazirmatn;src:url(assets/fonts/Vazirmatn-Regular.ttf) format("truetype");font-weight:400;font-display:swap}
+@font-face{font-family:Vazirmatn;src:url(assets/fonts/Vazirmatn-Bold.ttf) format("truetype");font-weight:700;font-display:swap}
+:root{
+  --navy:#0B1026;--space:#141A3A;--line:#222A55;--blue:#3D7BFF;--glow:#7FB2FF;
+  --violet:#9F8BFF;--white:#F4F6FF;--dust:#8A93B8;--amber:#FFB547;
+  --grad:linear-gradient(135deg,var(--blue),var(--violet));
+  --sans:Inter,system-ui,-apple-system,"Segoe UI",Roboto,"DejaVu Sans",sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,"SFMono-Regular","DejaVu Sans Mono",Menlo,monospace;
+  --r:18px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--navy);color:var(--white);font:16px/1.6 var(--sans);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+html[lang=fa] body{font-family:Vazirmatn,var(--sans);line-height:1.9}
+html[lang=en] [lang=fa]:not(html),html[lang=fa] [lang=en]:not(html){display:none!important}
+a{color:var(--glow);text-decoration:none}
+a:hover{text-decoration:underline}
+img{max-width:100%;display:block}
+code{font-family:var(--mono);font-size:.9em;background:var(--space);border:1px solid var(--line);border-radius:6px;padding:.1em .4em;direction:ltr;unicode-bidi:isolate}
+.wrap{width:min(1120px,100% - 40px);margin-inline:auto}
+.sky{position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:
+   radial-gradient(1px 1px at 12% 18%,#fff8 50%,transparent 51%),
+   radial-gradient(1px 1px at 72% 12%,#fff9 50%,transparent 51%),
+   radial-gradient(1.5px 1.5px at 85% 40%,#fff7 50%,transparent 51%),
+   radial-gradient(1px 1px at 32% 62%,#fff6 50%,transparent 51%),
+   radial-gradient(1px 1px at 55% 85%,#fff6 50%,transparent 51%),
+   radial-gradient(1.5px 1.5px at 8% 78%,#fff5 50%,transparent 51%),
+   radial-gradient(900px 600px at 80% -10%,#3D7BFF22,transparent 60%),
+   radial-gradient(700px 500px at -10% 30%,#9F8BFF18,transparent 60%)}
+/* nav */
+header.nav{position:sticky;top:0;z-index:10;background:#0B1026cc;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.nav .wrap{display:flex;align-items:center;gap:16px;height:64px}
+.brand{display:flex;align-items:center;gap:10px;color:var(--white);font-weight:700;font-size:18px}
+.brand img{width:32px;height:32px}
+.nav nav{display:none;gap:22px;margin-inline-start:auto;font-size:15px}
+.nav nav a{color:var(--dust)}
+.nav nav a:hover{color:var(--white);text-decoration:none}
+.nav .tools{display:flex;gap:8px;margin-inline-start:auto}
+@media(min-width:860px){.nav nav{display:flex}.nav .tools{margin-inline-start:12px}}
+.btn{display:inline-flex;align-items:center;gap:8px;border-radius:999px;padding:10px 18px;font-weight:600;font-size:15px;border:1px solid var(--line);color:var(--white);background:var(--space);cursor:pointer;font-family:inherit}
+.btn:hover{text-decoration:none;border-color:var(--glow)}
+.btn.primary{background:var(--grad);border-color:transparent;color:#fff;box-shadow:0 8px 30px #3D7BFF44}
+.btn.small{padding:6px 12px;font-size:14px}
+.btn svg{width:18px;height:18px}
+/* hero */
+.hero{padding:64px 0 40px;text-align:center}
+.hero .mark{width:136px;height:136px;margin:0 auto 18px;filter:drop-shadow(0 0 40px #7FB2FF55)}
+.eyebrow{display:inline-block;font:600 13px/1 var(--mono);letter-spacing:.04em;color:var(--amber);border:1px solid #FFB54755;background:#FFB54712;border-radius:999px;padding:8px 14px;margin-bottom:20px}
+html[lang=fa] .eyebrow{font-family:Vazirmatn,var(--mono);letter-spacing:0}
+h1{font-size:clamp(36px,7vw,68px);line-height:1.08;margin:0 0 14px;letter-spacing:-.02em}
+html[lang=fa] h1{letter-spacing:0;line-height:1.35}
+.grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{font-size:clamp(17px,2.4vw,21px);color:#C9D2F2;max-width:720px;margin:0 auto 28px}
+.cta{display:flex;flex-wrap:wrap;gap:12px;justify-content:center}
+.hero-shot{margin:48px auto 0;max-width:980px;border-radius:var(--r);overflow:hidden;border:1px solid var(--line);box-shadow:0 30px 80px #0008,0 0 0 1px #ffffff08;background:#fff}
+.hero-shot .bar{display:flex;gap:6px;align-items:center;padding:10px 14px;background:var(--space);border-bottom:1px solid var(--line);font:12px var(--mono);color:var(--dust);direction:ltr}
+.hero-shot .bar i{width:10px;height:10px;border-radius:50%;background:var(--line)}
+.hero-shot .bar span{margin-inline-start:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hero-shot img{max-height:520px;width:100%;object-fit:cover;object-position:top}
+/* sections */
+section{padding:72px 0}
+h2{font-size:clamp(28px,4vw,40px);margin:0 0 10px;letter-spacing:-.01em}
+html[lang=fa] h2{letter-spacing:0}
+.sub{color:var(--dust);margin:0 0 36px;max-width:720px}
+.grid{display:grid;gap:18px;grid-template-columns:1fr}
+@media(min-width:640px){.grid.two{grid-template-columns:1fr 1fr}.grid.three{grid-template-columns:1fr 1fr}}
+@media(min-width:960px){.grid.three{grid-template-columns:repeat(3,1fr)}}
+.card{background:linear-gradient(180deg,#141A3A,#10152f);border:1px solid var(--line);border-radius:var(--r);padding:24px}
+.card h3{margin:10px 0 6px;font-size:19px}
+.card p{margin:0;color:#C2CAE8}
+.icon{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;background:#3D7BFF1f;color:var(--glow);font-size:20px}
+.explain{font-size:18px;color:#D6DCF5}
+.explain p{margin:0 0 14px}
+.status{display:grid;gap:14px;grid-template-columns:1fr}
+@media(min-width:720px){.status{grid-template-columns:1fr 1fr}}
+.status ul{margin:8px 0 0;padding-inline-start:20px;color:#C2CAE8}
+.ok h3{color:#7EE2A8}.no h3{color:var(--amber)}
+/* gallery */
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:22px}
+.tab{font:600 14px var(--mono);padding:8px 14px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--dust);cursor:pointer}
+.tab[aria-selected=true]{background:var(--grad);color:#fff;border-color:transparent}
+.panel{display:none}.panel.on{display:grid}
+.shots{gap:18px;grid-template-columns:1fr}
+@media(min-width:640px){.shots{grid-template-columns:1fr 1fr}}
+@media(min-width:1000px){.shots{grid-template-columns:repeat(3,1fr)}}
+figure{margin:0;background:var(--space);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;cursor:zoom-in;transition:transform .2s,border-color .2s}
+figure:hover{transform:translateY(-3px);border-color:#3D7BFF88}
+figure .thumb{height:230px;background:#fff;overflow:hidden}
+figure .thumb img{width:100%;height:100%;object-fit:cover;object-position:top}
+figcaption{padding:14px 16px}
+figcaption b{display:block;font-size:15px}
+figcaption small{color:var(--dust);font-size:13px;display:block;margin-top:2px}
+.tag{display:inline-block;font:600 11px var(--mono);border-radius:6px;padding:2px 7px;margin-top:8px}
+.tag.good{background:#7EE2A81f;color:#7EE2A8}.tag.part{background:#FFB5471f;color:var(--amber)}
+.lightbox{position:fixed;inset:0;background:#05081acc;display:none;z-index:50;padding:24px;overflow:auto;cursor:zoom-out}
+.lightbox.on{display:block}
+.lightbox img{margin:0 auto;max-width:min(1280px,100%);border-radius:12px;box-shadow:0 20px 80px #000}
+/* timeline */
+.timeline{position:relative;margin:0;padding:0;list-style:none}
+.timeline:before{content:"";position:absolute;inset-block:6px;inset-inline-start:15px;width:2px;background:linear-gradient(var(--blue),var(--violet),var(--line))}
+.timeline li{position:relative;padding-inline-start:52px;margin-bottom:26px}
+.timeline .dot{position:absolute;inset-inline-start:6px;top:4px;width:20px;height:20px;border-radius:50%;background:var(--navy);border:2px solid #3A4580}
+.timeline .done .dot{background:var(--blue);border-color:var(--glow);box-shadow:0 0 16px #3D7BFF99}
+.timeline .now .dot{background:var(--white);border-color:var(--glow);box-shadow:0 0 22px #F4F6FFaa}
+.timeline .ver{font:600 13px var(--mono);color:var(--glow)}
+.timeline h3{margin:2px 0 4px;font-size:18px}
+.timeline p{margin:0;color:#C2CAE8}
+/* license */
+.license{display:grid;gap:18px;grid-template-columns:1fr}
+@media(min-width:720px){.license{grid-template-columns:1fr 1fr}}
+.license .card.free{border-color:#7EE2A855}.license .card.paid{border-color:#FFB54755}
+.big{font-size:22px;font-weight:700;margin:6px 0}
+/* quick start */
+pre{direction:ltr;text-align:left;background:#070b1c;border:1px solid var(--line);border-radius:14px;padding:18px;overflow:auto;font:14px/1.7 var(--mono);color:#D6DCF5;margin:0}
+pre .c{color:var(--dust)}
+footer{border-top:1px solid var(--line);padding:36px 0 48px;color:var(--dust);font-size:14px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:14px;justify-content:space-between;align-items:center}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+</style>
+</head>
+<body>
+<div class="sky" aria-hidden="true"></div>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/brand/oriuom-mark.svg" alt="">Oriuom</a>
+    <nav>
+      <a href="#what"><span lang="en">What it is</span><span lang="fa">چیست</span></a>
+      <a href="#gallery"><span lang="en">Screenshots</span><span lang="fa">تصاویر</span></a>
+      <a href="#features"><span lang="en">Features</span><span lang="fa">ویژگی‌ها</span></a>
+      <a href="#roadmap"><span lang="en">Roadmap</span><span lang="fa">نقشه‌ی راه</span></a>
+      <a href="#license"><span lang="en">License</span><span lang="fa">مجوز</span></a>
+    </nav>
+    <div class="tools">
+      <button class="btn small" id="langBtn" type="button" aria-label="Switch language / تغییر زبان"><span lang="en">فارسی</span><span lang="fa">English</span></button>
+      <a class="btn small" href="https://github.com/zhufyer/Oriuom" aria-label="GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span class="sr">GitHub</span></a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="wrap">
+      <img class="mark" src="assets/brand/alnilam-mark.svg" alt="Alnilam star logo">
+      <div class="eyebrow"><span lang="en">v0.3.0 · Alnilam engine preview</span><span lang="fa">نسخه‌ی ۰٫۳٫۰ · پیش‌نمایش موتور Alnilam</span></div>
+      <h1><span lang="en">Light on the machine.<br><span class="grad">Fast on the web.</span></span><span lang="fa">سبک برای سیستم،<br><span class="grad">سریع برای وب.</span></span></h1>
+      <p class="lead"><span lang="en"><b>Oriuom</b> is an independent web browser built from scratch in Rust. Its engine, <b>Alnilam</b>, is light, fast and treats Persian and right-to-left text as first-class.</span><span lang="fa"><b>اوریوم</b> مرورگر وبی مستقل است که از صفر با Rust ساخته می‌شود. موتور آن، <b>النیلام</b>، سبک و سریع است و فارسی و راست‌به‌چپ را درجه‌یک می‌داند.</span></p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/zhufyer/Oriuom"><span lang="en">View on GitHub</span><span lang="fa">مشاهده در گیت‌هاب</span></a>
+        <a class="btn" href="#gallery"><span lang="en">See it render real sites</span><span lang="fa">رندر سایت‌های واقعی را ببینید</span></a>
+      </div>
+      <div class="hero-shot">
+        <div class="bar"><i></i><i></i><i></i><span>oriuom-shell https://fa.wikipedia.org/wiki/راست_(زبان_برنامه‌نویسی) --width 1280</span></div>
+        <img src="assets/shots/v030-fa-wikipedia.png" alt="Persian Wikipedia article about Rust, rendered by Alnilam 0.3.0" loading="eager">
+      </div>
+    </div>
+  </section>
+
+  <section id="what">
+    <div class="wrap grid two" style="align-items:start">
+      <div>
+        <h2><span lang="en">What is it, in plain words?</span><span lang="fa">به زبان ساده، چیست؟</span></h2>
+      </div>
+      <div class="explain">
+        <p lang="en">A browser has two halves: the app you click on, and the <b>engine</b> that turns a web page's code into the picture on your screen. Chrome uses Blink, Safari uses WebKit. <b>Oriuom</b> is the app, and <b>Alnilam</b> is its own, new engine.</p>
+        <p lang="en">The names come from the night sky: Orion is the hunter constellation, and Alnilam is the bright star in the middle of his belt.</p>
+        <p lang="en">Today Alnilam can download a real website, lay it out (Persian included) and save it as an image. A clickable window and JavaScript come next.</p>
+        <p lang="fa">هر مرورگر دو نیمه دارد: برنامه‌ای که روی آن کلیک می‌کنید، و <b>موتوری</b> که کد صفحه‌ی وب را به تصویر روی صفحه تبدیل می‌کند. کروم از Blink استفاده می‌کند و سافاری از WebKit. <b>اوریوم</b> برنامه است و <b>النیلام</b> موتور تازه و اختصاصی آن.</p>
+        <p lang="fa">نام‌ها از آسمان شب آمده‌اند: اوریون صورت فلکی شکارچی است و النیلام ستاره‌ی درخشان وسط کمربند او.</p>
+        <p lang="fa">امروز النیلام می‌تواند یک سایت واقعی را دانلود کند، آن را (از جمله فارسی) بچیند و به‌صورت تصویر ذخیره کند. پنجره‌ی قابل کلیک و جاوااسکریپت مراحل بعدی‌اند.</p>
+      </div>
+    </div>
+    <div class="wrap status" style="margin-top:30px">
+      <div class="card ok"><h3><span lang="en">Works today (0.3.0)</span><span lang="fa">امروز کار می‌کند (۰٫۳٫۰)</span></h3>
+        <ul lang="en"><li>Loads real pages over HTTPS, with their CSS and images</li><li>Persian shaping, half-spaces, right-to-left and mixed text</li><li>Tables, lists, floats and basic flexbox</li><li>Saves the rendered page as a PNG image</li></ul>
+        <ul lang="fa"><li>بارگذاری صفحه‌های واقعی با HTTPS، همراه CSS و تصاویر</li><li>اتصال حروف فارسی، نیم‌فاصله، راست‌به‌چپ و متن مخلوط</li><li>جدول، فهرست، float و flexbox پایه</li><li>ذخیره‌ی صفحه‌ی رندرشده به‌صورت تصویر PNG</li></ul>
+      </div>
+      <div class="card no"><h3><span lang="en">Not yet</span><span lang="fa">هنوز نه</span></h3>
+        <ul lang="en"><li>No window to click and scroll</li><li>No JavaScript (interactive sites won't work)</li><li>No SVG, WebP/GIF, CSS Grid or web fonts</li><li>Not a daily browser yet: this is an engine preview</li></ul>
+        <ul lang="fa"><li>پنجره‌ای برای کلیک و اسکرول ندارد</li><li>جاوااسکریپت ندارد (سایت‌های تعاملی کار نمی‌کنند)</li><li>SVG، WebP/GIF، CSS Grid و فونت‌های وب ندارد</li><li>هنوز مرورگر روزمره نیست؛ پیش‌نمایش موتور است</li></ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="gallery">
+    <div class="wrap">
+      <h2><span lang="en">Screenshots by version</span><span lang="fa">تصاویر به تفکیک نسخه</span></h2>
+      <p class="sub"><span lang="en">Every image was drawn by Alnilam itself, no other browser involved. Click to enlarge.</span><span lang="fa">همه‌ی تصاویر را خود النیلام کشیده است، بدون هیچ مرورگر دیگری. برای بزرگ‌نمایی کلیک کنید.</span></p>
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" aria-selected="true" data-p="p3">v0.3.0</button>
+        <button class="tab" role="tab" aria-selected="false" data-p="p2">v0.2.0</button>
+        <button class="tab" role="tab" aria-selected="false" data-p="p1">v0.1.0</button>
+      </div>
+      <div class="panel shots on" id="p3" role="tabpanel">
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-fa-wikipedia.png" alt="fa.wikipedia Rust article"></div><figcaption><b>fa.wikipedia · راست</b><small lang="en">RTL layout, Persian shaping, infobox, images</small><small lang="fa">چیدمان راست‌به‌چپ، شکل‌دهی فارسی، جعبه‌ی اطلاعات، تصاویر</small><span class="tag good">✓ good</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-en-wikipedia.png" alt="en.wikipedia Rust article"></div><figcaption><b>en.wikipedia · Rust</b><small lang="en">Article, floated infobox, references</small><small lang="fa">مقاله، جعبه‌ی اطلاعات شناور، ارجاع‌ها</small><span class="tag good">✓ good</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-fa-wikipedia-main.png" alt="fa.wikipedia main page"></div><figcaption><b>fa.wikipedia</b><small lang="en">Two-column RTL portal, photos, lists</small><small lang="fa">صفحه‌ی اصلی دوستونی، عکس‌ها، فهرست‌ها</small><span class="tag good">✓ good</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-rust-lang.png" alt="rust-lang.org"></div><figcaption><b>rust-lang.org</b><small lang="en">Flexbox sections and cards; SVG logo not drawn yet</small><small lang="fa">بخش‌ها و کارت‌های flexbox؛ لوگوی SVG هنوز رسم نمی‌شود</small><span class="tag good">✓ good</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-gnu.png" alt="gnu.org in Persian"></div><figcaption><b>gnu.org</b><small lang="en">Served in Persian: real-world RTL</small><small lang="fa">نسخه‌ی فارسی سایت: آزمون واقعی راست‌به‌چپ</small><span class="tag good">✓ good</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-lite-cnn.png" alt="lite.cnn.com"></div><figcaption><b>lite.cnn.com</b><small lang="en">Text-only news, as intended</small><small lang="fa">اخبار متنی، همان‌طور که باید</small><span class="tag good">✓ good</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-mdn-html.png" alt="MDN HTML docs"></div><figcaption><b>MDN · HTML</b><small lang="en">Content fine; navigation flattened (needs Grid/JS)</small><small lang="fa">محتوا درست؛ منوها ساده شده‌اند (نیاز به Grid/JS)</small><span class="tag part">◐ partial</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-hacker-news.png" alt="Hacker News"></div><figcaption><b>Hacker News</b><small lang="en">Stories render; header bar and table width off</small><small lang="fa">فهرست خبرها رندر می‌شود؛ نوار سرصفحه و عرض جدول ایراد دارد</small><span class="tag part">◐ partial</span></figcaption></figure>
+      </div>
+      <div class="panel shots" id="p2" role="tabpanel">
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v020-rtl.png" alt="RTL demo page"></div><figcaption><b>examples/rtl.html</b><small lang="en">Persian shaping, bidi, inline-block, images, @media</small><small lang="fa">شکل‌دهی فارسی، bidi، inline-block، تصاویر، @media</small></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v020-fa-nocss.png" alt="fa.wikipedia without CSS"></div><figcaption><b>fa.wikipedia · <span lang="en">no CSS</span><span lang="fa">بدون CSS</span></b><small lang="en">Real Persian article with only built-in styles</small><small lang="fa">مقاله‌ی واقعی فارسی فقط با استایل داخلی</small></figcaption></figure>
+      </div>
+      <div class="panel shots" id="p1" role="tabpanel">
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v010-hello.png" alt="first Alnilam render"></div><figcaption><b>examples/hello.html</b><small lang="en">The very first Alnilam render: parse → style → layout → paint</small><small lang="fa">نخستین رندر النیلام: parse ← style ← layout ← paint</small></figcaption></figure>
+      </div>
+      <p style="margin-top:22px"><a href="https://github.com/zhufyer/Oriuom/tree/main/screenshots"><span lang="en">Full gallery with honest notes →</span><span lang="fa">گالری کامل با یادداشت‌های صادقانه ←</span></a></p>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <h2><span lang="en">Why Oriuom is different</span><span lang="fa">چرا اوریوم متفاوت است</span></h2>
+      <p class="sub"><span lang="en">Built for people who want a browser that respects their machine and their language.</span><span lang="fa">برای کسانی که مرورگری می‌خواهند که به سیستم و زبانشان احترام بگذارد.</span></p>
+      <div class="grid three">
+        <div class="card"><div class="icon">✦</div><h3><span lang="en">Light</span><span lang="fa">سبک</span></h3><p lang="en">Designed for a small memory footprint, so it stays usable on modest laptops and with many tabs.</p><p lang="fa">برای مصرف کم حافظه طراحی شده تا روی لپ‌تاپ‌های معمولی و با تب‌های زیاد هم روان بماند.</p></div>
+        <div class="card"><div class="icon">⚡</div><h3><span lang="en">Fast</span><span lang="fa">سریع</span></h3><p lang="en">Styling, layout and painting use every CPU core. Engine work for a full Wikipedia article takes about 65–150 ms; the rest is network time.</p><p lang="fa">استایل، چیدمان و رسم از همه‌ی هسته‌های پردازنده استفاده می‌کنند. کار موتور برای یک مقاله‌ی کامل ویکی‌پدیا حدود ۶۵ تا ۱۵۰ میلی‌ثانیه است؛ بقیه‌ی زمان صرف شبکه می‌شود.</p></div>
+        <div class="card"><div class="icon">ف</div><h3><span lang="en">Persian & RTL first</span><span lang="fa">فارسی و راست‌به‌چپ، درجه‌یک</span></h3><p lang="en">Correct letter joining, half-spaces, bidi and right-to-left layout, with the Vazirmatn font built in.</p><p lang="fa">اتصال درست حروف، نیم‌فاصله، متن دوجهتی و چیدمان راست‌به‌چپ، با فونت وزیرمتن داخلی.</p></div>
+        <div class="card"><div class="icon">◈</div><h3><span lang="en">Safer by design</span><span lang="fa">امن‌تر از پایه</span></h3><p lang="en">Written in Rust with unsafe code forbidden in every part, which removes a whole class of memory bugs.</p><p lang="fa">نوشته‌شده با Rust و ممنوعیت کد unsafe در همه‌ی بخش‌ها، که یک دسته‌ی کامل از خطاهای حافظه را حذف می‌کند.</p></div>
+        <div class="card"><div class="icon">◎</div><h3><span lang="en">Independent</span><span lang="fa">مستقل</span></h3><p lang="en">Not a fork of Chromium or WebKit. Its own HTML parser, CSS engine, layout, network stack and painter.</p><p lang="fa">فورک Chromium یا WebKit نیست. پارسر HTML، موتور CSS، چیدمان، شبکه و رسم اختصاصی خودش را دارد.</p></div>
+        <div class="card"><div class="icon">✓</div><h3><span lang="en">Measured, not guessed</span><span lang="fa">اندازه‌گیری، نه حدس</span></h3><p lang="en">63 automated tests, a conformance harness and benchmarks on every change. CI on Linux, macOS and Windows.</p><p lang="fa">۶۳ تست خودکار، آزمون انطباق و بنچمارک برای هر تغییر. CI روی لینوکس، مک و ویندوز.</p></div>
+      </div>
+      <div style="margin-top:36px">
+        <h3 style="margin:0 0 12px"><span lang="en">Try it in a terminal</span><span lang="fa">در ترمینال امتحانش کنید</span></h3>
+<pre><span class="c"># install Rust from https://rustup.rs, then:</span>
+git clone https://github.com/zhufyer/Oriuom.git && cd Oriuom
+cargo build --release
+cargo run --release -p oriuom-shell -- https://fa.wikipedia.org/ fa.png --width 1280</pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="roadmap">
+    <div class="wrap grid two" style="align-items:start">
+      <div>
+        <h2><span lang="en">Roadmap</span><span lang="fa">نقشه‌ی راه</span></h2>
+        <p class="sub"><span lang="en">One star at a time. Each phase ends with a measurable goal.</span><span lang="fa">ستاره به ستاره. هر مرحله با هدفی قابل اندازه‌گیری تمام می‌شود.</span></p>
+      </div>
+      <ol class="timeline">
+        <li class="done"><span class="dot"></span><span class="ver">0.1.0</span><h3><span lang="en">First pipeline</span><span lang="fa">نخستین پایپ‌لاین</span></h3><p lang="en">HTML → CSS → layout → paint → PNG.</p><p lang="fa">HTML ← CSS ← چیدمان ← رسم ← PNG.</p></li>
+        <li class="done"><span class="dot"></span><span class="ver">0.2.0</span><h3><span lang="en">Persian & right-to-left</span><span lang="fa">فارسی و راست‌به‌چپ</span></h3><p lang="en">Shaping, bidi, inline-block, selectors, @media, images, CI.</p><p lang="fa">شکل‌دهی، bidi، inline-block، selectorها، @media، تصاویر، CI.</p></li>
+        <li class="now"><span class="dot"></span><span class="ver">0.3.0 · <span lang="en">now</span><span lang="fa">اکنون</span></span><h3><span lang="en">Online</span><span lang="fa">آنلاین</span></h3><p lang="en">Own HTTPS stack, external CSS, network images, lists, flexbox, tables, floats, faster styling.</p><p lang="fa">شبکه‌ی HTTPS اختصاصی، CSS خارجی، تصاویر شبکه، فهرست، flexbox، جدول، float، استایل سریع‌تر.</p></li>
+        <li><span class="dot"></span><span class="ver"><span lang="en">next</span><span lang="fa">بعدی</span></span><h3><span lang="en">A real window</span><span lang="fa">پنجره‌ی واقعی</span></h3><p lang="en">GPU drawing, smooth scrolling, CSS Grid, SVG and more image formats, web fonts.</p><p lang="fa">رسم با کارت گرافیک، اسکرول روان، CSS Grid، SVG و قالب‌های تصویری بیشتر، فونت‌های وب.</p></li>
+        <li><span class="dot"></span><span class="ver"><span lang="en">then</span><span lang="fa">سپس</span></span><h3>JavaScript</h3><p lang="en">Interactive sites and web apps.</p><p lang="fa">سایت‌های تعاملی و برنامه‌های وب.</p></li>
+        <li><span class="dot"></span><span class="ver"><span lang="en">later</span><span lang="fa">بعدتر</span></span><h3><span lang="en">Sandbox & the full web</span><span lang="fa">قرنطینه‌ی امنیتی و وب کامل</span></h3><p lang="en">Each site in its own protected process; video, audio, modern APIs.</p><p lang="fa">هر سایت در پردازه‌ی محافظت‌شده‌ی خودش؛ ویدیو، صدا و APIهای مدرن.</p></li>
+        <li><span class="dot"></span><span class="ver">1.0</span><h3><span lang="en">The Oriuom browser</span><span lang="fa">مرورگر اوریوم</span></h3><p lang="en">Tabs, bookmarks, built-in tracker blocking, sleeping tabs that save memory.</p><p lang="fa">تب، نشانک، مسدودکننده‌ی ردیاب داخلی و تب‌های خواب برای صرفه‌جویی در حافظه.</p></li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="license">
+    <div class="wrap">
+      <h2><span lang="en">License</span><span lang="fa">مجوز</span></h2>
+      <p class="sub"><span lang="en">The source is public under the PolyForm Noncommercial License 1.0.0. That makes it source-available, not OSI "open source".</span><span lang="fa">کد تحت مجوز PolyForm Noncommercial 1.0.0 عمومی است؛ یعنی «کد در دسترس» (source-available)، نه «متن‌باز» به تعریف OSI.</span></p>
+      <div class="license">
+        <div class="card free"><div class="big" style="color:#7EE2A8"><span lang="en">Free for personal use</span><span lang="fa">رایگان برای استفاده‌ی شخصی</span></div><p lang="en">Read, build, run, modify and share it for personal projects, study, research, education and noncommercial organizations.</p><p lang="fa">برای پروژه‌های شخصی، یادگیری، پژوهش، آموزش و سازمان‌های غیرانتفاعی بخوانید، بسازید، اجرا کنید، تغییر دهید و به اشتراک بگذارید.</p></div>
+        <div class="card paid"><div class="big" style="color:var(--amber)"><span lang="en">Commercial use requires a license</span><span lang="fa">استفاده‌ی تجاری نیازمند مجوز است</span></div><p lang="en">Using Oriuom or Alnilam in a product, service or business needs a separate paid license from the owner. <a href="https://github.com/zhufyer/Oriuom/blob/main/COMMERCIAL.md">How to ask →</a></p><p lang="fa">استفاده از اوریوم یا النیلام در محصول، سرویس یا کسب‌وکار به مجوز جداگانه و پولی از مالک نیاز دارد. <a href="https://github.com/zhufyer/Oriuom/blob/main/COMMERCIAL.md">نحوه‌ی درخواست ←</a></p></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="brand" style="font-size:15px"><img src="assets/brand/alnilam-mark.svg" alt="" style="width:26px;height:26px">Oriuom 0.3.0 · Alnilam 0.3.0</div>
+    <div><span lang="en">© 2026 zhufyer. Source-available under PolyForm Noncommercial 1.0.0.</span><span lang="fa">© ۲۰۲۶ zhufyer. کد در دسترس تحت مجوز PolyForm Noncommercial 1.0.0.</span> · <a href="https://github.com/zhufyer/Oriuom">GitHub</a></div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lb" role="dialog" aria-modal="true" aria-label="Screenshot"><img alt=""></div>
+
+<script>
+(function(){
+  var root=document.documentElement, KEY='oriuom-lang';
+  function setLang(l){root.lang=l;root.dir=l==='fa'?'rtl':'ltr';try{localStorage.setItem(KEY,l)}catch(e){}
+    document.title=l==='fa'?'اوریوم · موتور النیلام: سبک برای سیستم، سریع برای وب':'Oriuom · Alnilam engine: light on the machine, fast on the web';}
+  var saved=null;try{saved=localStorage.getItem(KEY)}catch(e){}
+  var q=new URLSearchParams(location.search).get('lang');
+  setLang(q==='fa'||q==='en'?q:saved||((navigator.language||'').toLowerCase().indexOf('fa')===0?'fa':'en'));
+  document.getElementById('langBtn').addEventListener('click',function(){setLang(root.lang==='fa'?'en':'fa')});
+  var tabs=document.querySelectorAll('.tab');
+  tabs.forEach(function(t){t.addEventListener('click',function(){
+    tabs.forEach(function(x){x.setAttribute('aria-selected',x===t)});
+    document.querySelectorAll('.panel').forEach(function(p){p.classList.toggle('on',p.id===t.dataset.p)});
+  })});
+  var lb=document.getElementById('lb'), lbi=lb.querySelector('img');
+  document.querySelectorAll('figure img').forEach(function(i){i.closest('figure').addEventListener('click',function(){lbi.src=i.src;lbi.alt=i.alt;lb.classList.add('on')})});
+  lb.addEventListener('click',function(){lb.classList.remove('on')});
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')lb.classList.remove('on')});
+})();
+</script>
+</body>
+</html>

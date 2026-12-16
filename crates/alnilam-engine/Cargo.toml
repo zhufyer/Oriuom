@@ -1,0 +1,24 @@
+[package]
+name = "alnilam-engine"
+description = "Alnilam pipeline orchestrator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+alnilam-dom = { path = "../alnilam-dom" }
+alnilam-html = { path = "../alnilam-html" }
+alnilam-net = { path = "../alnilam-net" }
+alnilam-css = { path = "../alnilam-css" }
+alnilam-style = { path = "../alnilam-style" }
+alnilam-layout = { path = "../alnilam-layout" }
+alnilam-paint = { path = "../alnilam-paint" }
+alnilam-image = { path = "../alnilam-image" }
+
+[dev-dependencies]
+alnilam-style = { path = "../alnilam-style" }
+alnilam-layout = { path = "../alnilam-layout" }
+alnilam-paint = { path = "../alnilam-paint" }

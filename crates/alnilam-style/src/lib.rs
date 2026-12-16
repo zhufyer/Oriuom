@@ -1,0 +1,1600 @@
+//! Alnilam Style — selector matching, cascade, inheritance and computed values.
+//!
+//! Output is a flat `Vec<Option<ComputedStyle>>` indexed by `NodeId`, so later stages
+//! read styles with a single array lookup.
+//!
+//! Matching uses a **rule index**: every selector is filed under the most specific key of its subject
+//! compound (id → class → tag → universal), so an element only tests the selectors that could match it.
+//! Custom properties are inherited through a shared `Arc` map and `var()` is substituted per element.
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use alnilam_css::{parse_stylesheet, Color, Combinator, Compound, Declaration, MediaEnv, PseudoClass, Rule, Selector, Stylesheet, Unit, Value};
+use alnilam_dom::{Document, ElementData, NodeData, NodeId};
+
+pub const UA_CSS: &str = r#"
+html, address, blockquote, body, div, dl, dd, dt, fieldset, form, h1, h2, h3, h4, h5, h6, header, footer, nav,
+main, section, article, aside, hr, ol, ul, p, pre, figure, figcaption, details, summary, legend, center, hgroup, search { display: block }
+head, script, style, title, meta, link, base, template, area, datalist, param, rp, svg, math, [hidden], input[type=hidden] { display: none }
+li { display: list-item }
+table { display: table; border-spacing: 2px; box-sizing: border-box }
+caption { display: table-caption; text-align: center }
+thead, tbody, tfoot { display: table-row-group }
+tr { display: table-row }
+td, th { display: table-cell; padding: 1px }
+th { font-weight: bold; text-align: center }
+body { margin: 8px }
+h1 { font-size: 2em; margin: 0.67em 0; font-weight: bold }
+h2 { font-size: 1.5em; margin: 0.83em 0; font-weight: bold }
+h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold }
+h4 { margin: 1.33em 0; font-weight: bold }
+h5 { font-size: 0.83em; margin: 1.67em 0; font-weight: bold }
+h6 { font-size: 0.67em; margin: 2.33em 0; font-weight: bold }
+p, blockquote, ul, ol, dl, figure, pre { margin: 1em 0 }
+ul ul, ul ol, ol ul, ol ol { margin-top: 0; margin-bottom: 0 }
+ul, ol { padding-inline-start: 40px }
+ul { list-style-type: disc }
+ol { list-style-type: decimal }
+ul ul, ol ul { list-style-type: circle }
+ul ul ul, ol ul ul, ul ol ul, ol ol ul { list-style-type: square }
+dd { margin-inline-start: 40px }
+blockquote, figure { margin-inline-start: 40px; margin-inline-end: 40px }
+b, strong, th, dt { font-weight: bold }
+a:link { color: #0000ee; text-decoration: underline }
+u, ins { text-decoration: underline }
+small { font-size: smaller }
+big { font-size: larger }
+sub { vertical-align: sub; font-size: smaller }
+sup { vertical-align: super; font-size: smaller }
+code, pre, kbd, samp, tt { font-family: monospace }
+pre, xmp, listing, plaintext { white-space: pre }
+nobr { white-space: nowrap }
+hr { margin: 0.5em 0; border: 1px inset gray }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0 }
+input, button, select, textarea { display: inline-block; font-size: 13.33px }
+input, textarea, select { border: 1px solid #767676; padding: 1px 2px; min-width: 150px; min-height: 1.2em; background-color: white }
+button, input[type=submit], input[type=button] { border: 1px solid #767676; padding: 1px 6px; background-color: #efefef; min-width: 0 }
+input[type=checkbox], input[type=radio] { min-width: 13px; width: 13px; height: 13px; padding: 0 }
+img { vertical-align: baseline }
+[dir=rtl] { direction: rtl }
+[dir=ltr] { direction: ltr }
+center { text-align: center }
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Display {
+    Block,
+    Inline,
+    InlineBlock,
+    None,
+    ListItem,
+    Flex,
+    InlineFlex,
+    Table,
+    TableRowGroup,
+    TableRow,
+    TableCell,
+    TableCaption,
+}
+
+impl Display {
+    /// Participates in block layout (as opposed to inline-level).
+    #[inline]
+    pub fn is_block_level(self) -> bool {
+        matches!(
+            self,
+            Display::Block
+                | Display::ListItem
+                | Display::Flex
+                | Display::Table
+                | Display::TableRowGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableCaption
+        )
+    }
+    /// Atomic inline-level box.
+    #[inline]
+    pub fn is_atomic_inline(self) -> bool {
+        matches!(self, Display::InlineBlock | Display::InlineFlex)
+    }
+    #[inline]
+    pub fn is_flex(self) -> bool {
+        matches!(self, Display::Flex | Display::InlineFlex)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextAlign {
+    /// `start`: left in LTR, right in RTL (initial value)
+    Start,
+    End,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Ltr,
+    Rtl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStyle {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    DecimalLeadingZero,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+    /// Persian digits (۱، ۲، ۳)
+    Persian,
+    /// Arabic-Indic digits (١، ٢، ٣)
+    ArabicIndic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+}
+
+impl WhiteSpace {
+    /// Spaces and tabs are preserved.
+    pub fn preserves_spaces(self) -> bool {
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap)
+    }
+    /// Newlines are forced breaks.
+    pub fn preserves_newlines(self) -> bool {
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine)
+    }
+    /// Lines may wrap at soft opportunities.
+    pub fn wraps(self) -> bool {
+        !matches!(self, WhiteSpace::Pre | WhiteSpace::Nowrap)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VerticalAlign {
+    Baseline,
+    Middle,
+    Top,
+    Bottom,
+    TextTop,
+    TextBottom,
+    Sub,
+    Super,
+    /// Raise by this many px (positive = up).
+    Length(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    End,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Stretch,
+    Start,
+    End,
+    Center,
+    Baseline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyle {
+    None,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+/// A length that may be a percentage of the containing block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Dim {
+    Px(f32),
+    Pct(f32),
+    /// `calc(px + pct%)`
+    Calc(f32, f32),
+}
+
+impl Dim {
+    #[inline]
+    pub fn resolve(self, base: f32) -> f32 {
+        match self {
+            Dim::Px(v) => v,
+            Dim::Pct(p) => base * p / 100.0,
+            Dim::Calc(px, p) => px + base * p / 100.0,
+        }
+    }
+    /// Value when the percentage base is unknown (percentages resolve to `None`).
+    #[inline]
+    pub fn px(self) -> Option<f32> {
+        match self {
+            Dim::Px(v) => Some(v),
+            Dim::Calc(v, 0.0) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Inherited custom properties (`--name: value`).
+pub type Vars = Arc<HashMap<Box<str>, Box<str>>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputedStyle {
+    pub display: Display,
+    pub color: Color,
+    pub background: Color,
+    pub font_size: f32,
+    pub bold: bool,
+    pub monospace: bool,
+    pub underline: bool,
+    pub line_height: f32,
+    pub text_align: TextAlign,
+    pub direction: Direction,
+    pub white_space: WhiteSpace,
+    pub vertical_align: VerticalAlign,
+    pub list_style: ListStyle,
+    /// top, right, bottom, left
+    pub margin: [f32; 4],
+    pub padding: [f32; 4],
+    /// Used border widths (0 where the style is `none`/`hidden`).
+    pub border: [f32; 4],
+    pub border_style: [BorderStyle; 4],
+    /// `None` = currentColor.
+    pub border_color: [Option<Color>; 4],
+    border_spec: [f32; 4],
+    pub width: Option<Dim>,
+    pub height: Option<Dim>,
+    pub min_width: Option<Dim>,
+    pub max_width: Option<Dim>,
+    pub min_height: Option<Dim>,
+    pub max_height: Option<Dim>,
+    pub box_sizing_border: bool,
+    pub position: Position,
+    /// top, right, bottom, left
+    pub inset: [Option<Dim>; 4],
+    pub float: Float,
+    pub visible: bool,
+    /// `opacity: 0` on this element or an ancestor.
+    pub transparent: bool,
+    pub overflow_hidden: bool,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: bool,
+    pub justify_content: Justify,
+    pub align_items: Align,
+    pub align_self: Option<Align>,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    /// `None` = auto
+    pub flex_basis: Option<Dim>,
+    pub row_gap: f32,
+    pub column_gap: f32,
+    pub order: i32,
+    pub border_spacing: f32,
+    pub vars: Option<Vars>,
+    /// Painted through a CSS mask (unsupported): background suppressed.
+    pub masked: bool,
+    /// `caption-side: bottom` (inherited)
+    pub caption_bottom: bool,
+    /// `clear`: bit 1 = left, bit 2 = right
+    pub clear: u8,
+}
+
+impl ComputedStyle {
+    pub fn initial() -> Self {
+        ComputedStyle {
+            display: Display::Inline,
+            color: Color::BLACK,
+            background: Color::TRANSPARENT,
+            font_size: 16.0,
+            bold: false,
+            monospace: false,
+            underline: false,
+            line_height: 1.2,
+            text_align: TextAlign::Start,
+            direction: Direction::Ltr,
+            white_space: WhiteSpace::Normal,
+            vertical_align: VerticalAlign::Baseline,
+            list_style: ListStyle::Disc,
+            margin: [0.0; 4],
+            padding: [0.0; 4],
+            border: [0.0; 4],
+            border_style: [BorderStyle::None; 4],
+            border_color: [None; 4],
+            border_spec: [3.0; 4],
+            width: None,
+            height: None,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            box_sizing_border: false,
+            position: Position::Static,
+            inset: [None; 4],
+            float: Float::None,
+            visible: true,
+            transparent: false,
+            overflow_hidden: false,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: false,
+            justify_content: Justify::Start,
+            align_items: Align::Stretch,
+            align_self: None,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: None,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            order: 0,
+            border_spacing: 0.0,
+            vars: None,
+            masked: false,
+            caption_bottom: false,
+            clear: 0,
+        }
+    }
+
+    /// Start of a child style: inherited properties copied, the rest reset.
+    pub fn inherit_from(p: &ComputedStyle) -> Self {
+        ComputedStyle {
+            color: p.color,
+            font_size: p.font_size,
+            bold: p.bold,
+            monospace: p.monospace,
+            underline: p.underline,
+            line_height: p.line_height,
+            text_align: p.text_align,
+            direction: p.direction,
+            white_space: p.white_space,
+            list_style: p.list_style,
+            visible: p.visible,
+            transparent: p.transparent,
+            border_spacing: p.border_spacing,
+            caption_bottom: p.caption_bottom,
+            vars: p.vars.clone(),
+            ..Self::initial()
+        }
+    }
+
+    /// Resolved color of border side `i`.
+    #[inline]
+    pub fn border_color_of(&self, i: usize) -> Color {
+        self.border_color[i].unwrap_or(self.color)
+    }
+
+    /// Horizontal padding + border.
+    #[inline]
+    pub fn h_extra(&self) -> f32 {
+        self.padding[1] + self.padding[3] + self.border[1] + self.border[3]
+    }
+    /// Vertical padding + border.
+    #[inline]
+    pub fn v_extra(&self) -> f32 {
+        self.padding[0] + self.padding[2] + self.border[0] + self.border[2]
+    }
+    /// Out of normal flow (absolutely positioned).
+    #[inline]
+    pub fn out_of_flow(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+    /// Painted at all?
+    #[inline]
+    pub fn paints(&self) -> bool {
+        self.visible && !self.transparent
+    }
+}
+
+pub struct StyleEngine {
+    sheets: Vec<Stylesheet>, // [0] = UA
+    /// Viewport / user preferences that `@media` rules are evaluated against.
+    pub media: MediaEnv,
+    /// Element under the pointer; it and its ancestors match `:hover`.
+    pub hover: Option<NodeId>,
+}
+
+impl Default for StyleEngine {
+    fn default() -> Self {
+        StyleEngine {
+            sheets: vec![ua_sheet().clone()],
+            media: MediaEnv::default(),
+            hover: None,
+        }
+    }
+}
+
+fn ua_sheet() -> &'static Stylesheet {
+    static UA: std::sync::OnceLock<Stylesheet> = std::sync::OnceLock::new();
+    UA.get_or_init(|| parse_stylesheet(UA_CSS))
+}
+
+/// Computed styles: one dense entry per styled element; text nodes share their parent's entry
+/// (a text node's inherited properties are exactly its parent's, and layout reads only those).
+pub struct StyleMap {
+    pub styles: Vec<ComputedStyle>,
+    /// Per node: index into `styles`, or `u32::MAX` when the node is not rendered.
+    pub slot: Vec<u32>,
+}
+
+impl StyleMap {
+    #[inline]
+    pub fn get(&self, id: NodeId) -> Option<&ComputedStyle> {
+        let k = *self.slot.get(id.idx())?;
+        self.styles.get(k as usize)
+    }
+}
+
+/// FxHash-style hasher for the rule index (short string keys; DoS resistance is not needed here).
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(K);
+        }
+        for &b in rest {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+/// Text content of a `<style>` element.
+pub fn style_text(doc: &Document, id: NodeId) -> String {
+    doc.get(id)
+        .children
+        .iter()
+        .filter_map(|&c| if let NodeData::Text(t) = &doc.get(c).data { Some(t.as_str()) } else { None })
+        .collect()
+}
+
+/// Collect author `<style>` sheets from the document (no external loading).
+pub fn author_sheets(doc: &Document) -> Vec<Stylesheet> {
+    let mut v = Vec::new();
+    for (i, n) in doc.nodes.iter().enumerate() {
+        if let NodeData::Element(e) = &n.data {
+            if e.name == "style" {
+                v.push(parse_stylesheet(&style_text(doc, NodeId(i as u32))));
+            }
+        }
+    }
+    v
+}
+
+/// One selector of one rule, filed in the index.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// Global rule order (UA rules first).
+    rule: u32,
+    sel: u16,
+    spec: u32,
+    /// Bloom bits of tags / ids / classes the selector requires on *ancestors* (fast reject).
+    anc: Bloom,
+}
+
+/// 256-bit Bloom filter over ancestor tags, ids and classes.
+type Bloom = [u64; 4];
+
+#[inline]
+fn bloom_bit(kind: u8, s: &str) -> (usize, u64) {
+    use std::hash::Hasher;
+    let mut h = FxHasher::default();
+    h.write_u8(kind);
+    h.write(s.as_bytes());
+    let v = h.finish();
+    let bit = (v >> 32) as usize & 255;
+    (bit >> 6, 1u64 << (bit & 63))
+}
+
+#[inline]
+fn bloom_add(b: &mut Bloom, kind: u8, s: &str) {
+    let (w, m) = bloom_bit(kind, s);
+    b[w] |= m;
+}
+
+/// Ancestor requirements of a selector: compounds linked by child / descendant combinators.
+fn selector_bloom(sel: &Selector) -> Bloom {
+    let mut b = [0u64; 4];
+    for i in 1..sel.parts.len() {
+        if !matches!(sel.parts[i - 1].1, Some(Combinator::Child | Combinator::Descendant) | None) {
+            continue;
+        }
+        let c = &sel.parts[i].0;
+        if let Some(t) = &c.tag {
+            bloom_add(&mut b, b't', t);
+        }
+        if let Some(id) = &c.id {
+            bloom_add(&mut b, b'#', id);
+        }
+        for cl in &c.classes {
+            bloom_add(&mut b, b'.', cl);
+        }
+    }
+    b
+}
+
+/// Add an element's own tag / id / classes to a filter.
+fn element_bloom(b: &mut Bloom, e: &ElementData) {
+    bloom_add(b, b't', &e.name);
+    if let Some(id) = e.id() {
+        bloom_add(b, b'#', id);
+    }
+    if let Some(cls) = e.attr("class") {
+        for c in cls.split_ascii_whitespace() {
+            bloom_add(b, b'.', c);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RuleIndex<'s> {
+    rules: Vec<(&'s Rule, bool)>, // (rule, author)
+    by_id: FxMap<&'s str, Vec<Entry>>,
+    by_class: FxMap<&'s str, Vec<Entry>>,
+    by_tag: FxMap<&'s str, Vec<Entry>>,
+    universal: Vec<Entry>,
+}
+
+impl<'s> RuleIndex<'s> {
+    fn build(sheets: &'s [Stylesheet], media: &MediaEnv) -> Self {
+        let mut ix = RuleIndex::default();
+        for (si, sheet) in sheets.iter().enumerate() {
+            for rule in &sheet.rules {
+                if !rule.media.as_ref().is_none_or(|m| m.matches(media)) {
+                    continue;
+                }
+                let r = ix.rules.len() as u32;
+                ix.rules.push((rule, si > 0));
+                for (k, sel) in rule.selectors.iter().enumerate() {
+                    let e = Entry {
+                        rule: r,
+                        sel: k as u16,
+                        spec: sel.specificity(),
+                        anc: selector_bloom(sel),
+                    };
+                    let subj = &sel.parts[0].0;
+                    if let Some(id) = &subj.id {
+                        ix.by_id.entry(id.as_str()).or_default().push(e);
+                    } else if let Some(c) = subj.classes.first() {
+                        ix.by_class.entry(c.as_str()).or_default().push(e);
+                    } else if let Some(t) = &subj.tag {
+                        ix.by_tag.entry(t.as_str()).or_default().push(e);
+                    } else {
+                        ix.universal.push(e);
+                    }
+                }
+            }
+        }
+        ix
+    }
+}
+
+impl StyleEngine {
+    pub fn add_sheet(&mut self, s: Stylesheet) {
+        self.sheets.push(s);
+    }
+
+    pub fn compute(&self, doc: &Document) -> StyleMap {
+        const NONE: u32 = u32::MAX;
+        let mut styles: Vec<ComputedStyle> = Vec::with_capacity(doc.nodes.len() / 2 + 1);
+        let mut slot: Vec<u32> = vec![NONE; doc.nodes.len()];
+        let root_style = ComputedStyle {
+            display: Display::Block,
+            ..ComputedStyle::initial()
+        };
+        let ix = RuleIndex::build(&self.sheets, &self.media);
+        let cx = MatchCx { doc, hover: self.hover };
+        let env = Env {
+            media: self.media,
+            root_font: 16.0,
+        };
+        // iterative DFS (no recursion → no stack overflow on deep trees); parents are styled before children
+        // (node, parent, Bloom filter of the node's ancestors)
+        let mut stack: Vec<(NodeId, NodeId, Bloom)> = vec![(Document::ROOT, Document::ROOT, [0; 4])];
+        let mut cands: Vec<(u32, u32)> = Vec::with_capacity(64);
+        let mut matched: Vec<(bool, u32, u32, u32)> = Vec::with_capacity(64);
+        let mut env = env;
+        while let Some((id, parent, anc)) = stack.pop() {
+            let node = doc.get(id);
+            let parent_slot = slot[parent.idx()];
+            let parent_style = if id == Document::ROOT {
+                &root_style
+            } else {
+                styles.get(parent_slot as usize).unwrap_or(&root_style)
+            };
+            let style = match &node.data {
+                NodeData::Document => root_style.clone(),
+                NodeData::Element(e) => {
+                    cands.clear();
+                    let mut test = |list: &[Entry]| {
+                        for en in list {
+                            if (anc[0] & en.anc[0]) != en.anc[0]
+                                || (anc[1] & en.anc[1]) != en.anc[1]
+                                || (anc[2] & en.anc[2]) != en.anc[2]
+                                || (anc[3] & en.anc[3]) != en.anc[3]
+                            {
+                                continue; // a required ancestor feature is missing
+                            }
+                            let (rule, _) = ix.rules[en.rule as usize];
+                            if cx.matches(id, e, &rule.selectors[en.sel as usize]) {
+                                cands.push((en.rule, en.spec));
+                            }
+                        }
+                    };
+                    if let Some(i) = e.id() {
+                        if let Some(l) = ix.by_id.get(i) {
+                            test(l);
+                        }
+                    }
+                    if let Some(cls) = e.attr("class") {
+                        for c in cls.split_ascii_whitespace() {
+                            if let Some(l) = ix.by_class.get(c) {
+                                test(l);
+                            }
+                        }
+                    }
+                    if let Some(l) = ix.by_tag.get(e.name.as_str()) {
+                        test(l);
+                    }
+                    test(&ix.universal);
+                    // one entry per rule, with the highest matching specificity
+                    cands.sort_unstable();
+                    matched.clear();
+                    let mut k = 0;
+                    while k < cands.len() {
+                        let r = cands[k].0;
+                        let mut spec = cands[k].1;
+                        while k + 1 < cands.len() && cands[k + 1].0 == r {
+                            k += 1;
+                            spec = spec.max(cands[k].1);
+                        }
+                        let (rule, author) = ix.rules[r as usize];
+                        for (di, d) in rule.declarations.iter().enumerate() {
+                            let w = (author as u32) << 24 | spec;
+                            matched.push((d.important, w, r, di as u32));
+                        }
+                        k += 1;
+                    }
+                    matched.sort_unstable();
+                    let inline = e.attr("style").map(alnilam_css::parse_declarations).unwrap_or_default();
+                    // cascade order: normal (by weight/order), normal inline, important, important inline
+                    let n_normal = matched.iter().take_while(|m| !m.0).count();
+                    let decl = |m: &(bool, u32, u32, u32)| &ix.rules[m.2 as usize].0.declarations[m.3 as usize];
+                    let ordered = matched[..n_normal]
+                        .iter()
+                        .map(decl)
+                        .chain(inline.iter().filter(|d| !d.important))
+                        .chain(matched[n_normal..].iter().map(decl))
+                        .chain(inline.iter().filter(|d| d.important));
+                    let mut s = ComputedStyle::inherit_from(parent_style);
+                    let ordered: Vec<&Declaration> = ordered.collect();
+                    // custom properties first, so var() sees this element's own definitions
+                    if ordered.iter().any(|d| d.is_custom()) {
+                        let mut map: HashMap<Box<str>, Box<str>> = s.vars.as_deref().cloned().unwrap_or_default();
+                        for d in ordered.iter().filter(|d| d.is_custom()) {
+                            if let Some(raw) = &d.raw {
+                                map.insert(d.name.as_str().into(), raw.clone());
+                            }
+                        }
+                        s.vars = Some(Arc::new(map));
+                    }
+                    for d in ordered {
+                        if d.is_custom() {
+                            continue;
+                        }
+                        if d.has_var() {
+                            apply_with_vars(&mut s, d, parent_style, &env);
+                        } else {
+                            apply(&mut s, d, parent_style, &env);
+                        }
+                    }
+                    finalize(&mut s, parent_style, e);
+                    if e.name == "html" {
+                        env.root_font = s.font_size;
+                    }
+                    s
+                }
+                NodeData::Text(_) => {
+                    slot[id.idx()] = parent_slot;
+                    continue;
+                }
+                NodeData::Comment(_) => continue,
+            };
+            let display = style.display;
+            slot[id.idx()] = styles.len() as u32;
+            styles.push(style);
+            if display == Display::None {
+                continue; // subtree not rendered: skip work entirely
+            }
+            let mut child_anc = anc;
+            if let NodeData::Element(e) = &node.data {
+                element_bloom(&mut child_anc, e);
+            }
+            for &c in node.children.iter().rev() {
+                stack.push((c, id, child_anc));
+            }
+        }
+        StyleMap { styles, slot }
+    }
+}
+
+/// Values computed after all declarations are applied.
+fn finalize(s: &mut ComputedStyle, parent: &ComputedStyle, e: &ElementData) {
+    if s.masked {
+        s.background = Color::TRANSPARENT;
+    }
+    for i in 0..4 {
+        s.border[i] = if s.border_style[i] == BorderStyle::None { 0.0 } else { s.border_spec[i] };
+    }
+    if s.out_of_flow() || s.float != Float::None {
+        // blockification (CSS 2.1 §9.7)
+        s.display = match s.display {
+            Display::Inline | Display::InlineBlock => Display::Block,
+            Display::InlineFlex => Display::Flex,
+            d => d,
+        };
+    }
+    if parent.display.is_flex() {
+        // flex items are blockified
+        s.display = match s.display {
+            Display::Inline | Display::InlineBlock => Display::Block,
+            Display::InlineFlex => Display::Flex,
+            d => d,
+        };
+    }
+    let _ = e;
+}
+
+/// Evaluation context for lengths.
+struct Env {
+    media: MediaEnv,
+    root_font: f32,
+}
+
+/// Matching context: the document plus dynamic state (`:hover`).
+pub struct MatchCx<'a> {
+    pub doc: &'a Document,
+    pub hover: Option<NodeId>,
+}
+
+impl MatchCx<'_> {
+    /// Element siblings of `id` (including itself), in order.
+    fn element_siblings(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let kids: &[NodeId] = match self.doc.get(id).parent {
+            Some(p) => &self.doc.get(p).children,
+            None => &[],
+        };
+        kids.iter().copied().filter(|&c| self.doc.element(c).is_some())
+    }
+
+    /// 1-based index among element siblings (optionally of the same type), and their count.
+    fn position(&self, id: NodeId, same_type: Option<&str>) -> (i32, i32) {
+        if self.doc.get(id).parent.is_none() {
+            return (1, 1);
+        }
+        let (mut idx, mut count) = (0, 0);
+        for c in self.element_siblings(id) {
+            if same_type.is_some_and(|t| self.doc.tag(c) != Some(t)) {
+                continue;
+            }
+            count += 1;
+            if c == id {
+                idx = count;
+            }
+        }
+        (idx, count)
+    }
+
+    fn prev_element(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.doc.get(id).parent?;
+        let kids = &self.doc.get(p).children;
+        let pos = kids.iter().position(|&c| c == id)?;
+        kids[..pos].iter().rev().copied().find(|&c| self.doc.element(c).is_some())
+    }
+
+    fn is_hovered(&self, id: NodeId) -> bool {
+        let mut cur = self.hover;
+        while let Some(h) = cur {
+            if h == id {
+                return true;
+            }
+            cur = self.doc.get(h).parent;
+        }
+        false
+    }
+
+    fn compound_matches(&self, id: NodeId, e: &ElementData, c: &Compound) -> bool {
+        if let Some(t) = &c.tag {
+            if *t != e.name {
+                return false;
+            }
+        }
+        if let Some(i) = &c.id {
+            if e.id() != Some(i.as_str()) {
+                return false;
+            }
+        }
+        if !c.classes.is_empty() {
+            let Some(cls) = e.attr("class") else { return false };
+            if !c.classes.iter().all(|cl| cls.split_ascii_whitespace().any(|x| x == cl)) {
+                return false;
+            }
+        }
+        if !c.attrs.iter().all(|a| a.matches(e.attr(&a.name))) {
+            return false;
+        }
+        c.pseudos.iter().all(|p| match p {
+            PseudoClass::Hover => self.is_hovered(id),
+            PseudoClass::Root => e.name == "html",
+            PseudoClass::FirstChild => self.position(id, None).0 == 1,
+            PseudoClass::LastChild => {
+                let (i, n) = self.position(id, None);
+                i == n
+            }
+            PseudoClass::OnlyChild => self.position(id, None).1 == 1,
+            PseudoClass::NthChild(a, b) => PseudoClass::nth_matches(*a, *b, self.position(id, None).0),
+            PseudoClass::NthLastChild(a, b) => {
+                let (i, n) = self.position(id, None);
+                PseudoClass::nth_matches(*a, *b, n - i + 1)
+            }
+            PseudoClass::FirstOfType => self.position(id, Some(&e.name)).0 == 1,
+            PseudoClass::LastOfType => {
+                let (i, n) = self.position(id, Some(&e.name));
+                i == n
+            }
+            PseudoClass::OnlyOfType => self.position(id, Some(&e.name)).1 == 1,
+            PseudoClass::NthOfType(a, b) => PseudoClass::nth_matches(*a, *b, self.position(id, Some(&e.name)).0),
+            PseudoClass::Empty => self.doc.get(id).children.iter().all(|&c| match &self.doc.get(c).data {
+                NodeData::Element(_) => false,
+                NodeData::Text(t) => t.is_empty(),
+                _ => true,
+            }),
+            PseudoClass::Link => matches!(e.name.as_str(), "a" | "area") && e.attr("href").is_some(),
+            PseudoClass::Never => false,
+            PseudoClass::Not(list) => !list.iter().any(|c| self.compound_matches(id, e, c)),
+            PseudoClass::Is(list, _) => list.iter().any(|c| self.compound_matches(id, e, c)),
+        })
+    }
+
+    /// Right-to-left matching with backtracking for descendant / sibling combinators.
+    pub fn matches(&self, id: NodeId, e: &ElementData, sel: &Selector) -> bool {
+        if !self.compound_matches(id, e, &sel.parts[0].0) {
+            return false;
+        }
+        self.match_from(id, sel, 0)
+    }
+
+    fn match_from(&self, id: NodeId, sel: &Selector, i: usize) -> bool {
+        if i + 1 >= sel.parts.len() {
+            return true;
+        }
+        let comb = sel.parts[i].1.unwrap_or(Combinator::Descendant);
+        let next = &sel.parts[i + 1].0;
+        let test = |n: NodeId| {
+            self.doc
+                .element(n)
+                .is_some_and(|ne| self.compound_matches(n, ne, next) && self.match_from(n, sel, i + 1))
+        };
+        match comb {
+            Combinator::Child => self.doc.get(id).parent.is_some_and(test),
+            Combinator::Descendant => {
+                let mut cur = self.doc.get(id).parent;
+                while let Some(p) = cur {
+                    if test(p) {
+                        return true;
+                    }
+                    cur = self.doc.get(p).parent;
+                }
+                false
+            }
+            Combinator::NextSibling => self.prev_element(id).is_some_and(test),
+            Combinator::SubsequentSibling => {
+                let mut cur = self.prev_element(id);
+                while let Some(p) = cur {
+                    if test(p) {
+                        return true;
+                    }
+                    cur = self.prev_element(p);
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Convenience wrapper without dynamic state.
+pub fn matches(doc: &Document, id: NodeId, e: &ElementData, sel: &Selector) -> bool {
+    MatchCx { doc, hover: None }.matches(id, e, sel)
+}
+
+fn calc_dim(c: &alnilam_css::Calc, font: f32, env: &Env) -> Dim {
+    let px = c.px + c.em * font + c.rem * env.root_font + c.vw * env.media.width / 100.0 + c.vh * env.media.height / 100.0;
+    if c.pct == 0.0 {
+        Dim::Px(px)
+    } else {
+        Dim::Calc(px, c.pct)
+    }
+}
+
+fn dim(v: &Value, font: f32, env: &Env) -> Option<Dim> {
+    match v {
+        Value::Length(n, Unit::Percent) => Some(Dim::Pct(*n)),
+        Value::Calc(c) => Some(calc_dim(c, font, env)),
+        _ => len(v, font, None, env).map(Dim::Px),
+    }
+}
+
+fn len(v: &Value, font: f32, pct_base: Option<f32>, env: &Env) -> Option<f32> {
+    match v {
+        Value::Length(n, Unit::Px) => Some(*n),
+        Value::Length(n, Unit::Em) => Some(n * font),
+        Value::Length(n, Unit::Rem) => Some(n * env.root_font),
+        Value::Length(n, Unit::Vw) => Some(n * env.media.width / 100.0),
+        Value::Length(n, Unit::Vh) => Some(n * env.media.height / 100.0),
+        Value::Length(n, Unit::Percent) => pct_base.map(|b| b * n / 100.0),
+        Value::Calc(c) => match calc_dim(c, font, env) {
+            Dim::Px(p) => Some(p),
+            d => pct_base.map(|b| d.resolve(b)),
+        },
+        Value::Number(n) if *n == 0.0 => Some(0.0),
+        _ => None,
+    }
+}
+
+/// Substitute `var()` references from the element's custom properties, re-parse and apply.
+fn apply_with_vars(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &Env) {
+    let Some(raw) = &d.raw else { return };
+    let vars = s.vars.clone();
+    let lookup = |n: &str| vars.as_ref().and_then(|m| m.get(n)).map(|v| &**v);
+    let Some(text) = alnilam_css::substitute_vars(raw, &lookup) else { return };
+    let mut decls = Vec::with_capacity(4);
+    alnilam_css::expand_declaration(&d.name, &text, d.important, &mut decls);
+    for x in &decls {
+        apply(s, x, parent, env);
+    }
+}
+
+fn side_index(side: &str, dir: Direction) -> Option<usize> {
+    Some(match side {
+        "top" => 0,
+        "right" => 1,
+        "bottom" => 2,
+        "left" => 3,
+        "inline-start" => {
+            if dir == Direction::Rtl {
+                1
+            } else {
+                3
+            }
+        }
+        "inline-end" => {
+            if dir == Direction::Rtl {
+                3
+            } else {
+                1
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn align_kw(kw: &str) -> Option<Align> {
+    Some(match kw {
+        "stretch" | "normal" => Align::Stretch,
+        "flex-start" | "start" | "self-start" | "left" => Align::Start,
+        "flex-end" | "end" | "self-end" | "right" => Align::End,
+        "center" => Align::Center,
+        "baseline" | "first" | "last" => Align::Baseline,
+        _ => return None,
+    })
+}
+
+fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &Env) {
+    let Some(v) = d.value.first() else { return };
+    let kw = if let Value::Keyword(k) = v { k.as_str() } else { "" };
+    if kw == "inherit" {
+        match d.name.as_str() {
+            "color" => s.color = parent.color,
+            "direction" => s.direction = parent.direction,
+            "background-color" => s.background = parent.background,
+            "font-size" => s.font_size = parent.font_size,
+            "font-weight" => s.bold = parent.bold,
+            "line-height" => s.line_height = parent.line_height,
+            "text-align" => s.text_align = parent.text_align,
+            "white-space" => s.white_space = parent.white_space,
+            "display" => s.display = parent.display,
+            "width" => s.width = parent.width,
+            "height" => s.height = parent.height,
+            "visibility" => s.visible = parent.visible,
+            _ => {}
+        }
+        return;
+    }
+    if kw == "initial" || kw == "unset" || kw == "revert" || kw == "revert-layer" {
+        let init = ComputedStyle::initial();
+        match d.name.as_str() {
+            "display" if kw == "initial" => s.display = init.display,
+            "color" if kw == "initial" => s.color = init.color,
+            "background-color" => s.background = init.background,
+            "width" => s.width = None,
+            "height" => s.height = None,
+            "max-width" => s.max_width = None,
+            "min-width" => s.min_width = None,
+            "float" => s.float = Float::None,
+            "position" => s.position = Position::Static,
+            _ => {}
+        }
+        return;
+    }
+    let fs = s.font_size;
+    let name = d.name.as_str();
+    match name {
+        "display" => {
+            let kw2 = d.value.get(1).and_then(|v| if let Value::Keyword(k) = v { Some(k.as_str()) } else { None });
+            s.display = match (kw, kw2) {
+                ("block" | "flow-root" | "grid" | "flow" | "-webkit-box" | "contents" | "ruby", None) => Display::Block,
+                ("block", Some("flex")) | ("flex", None) | ("-webkit-flex", None) | ("-ms-flexbox", None) => Display::Flex,
+                ("inline", Some("flex")) | ("inline-flex", None) | ("-webkit-inline-flex", None) => Display::InlineFlex,
+                ("list-item", _) | ("block", Some("list-item")) => Display::ListItem,
+                ("inline", None) | ("inline", Some("flow")) => Display::Inline,
+                ("inline-block" | "inline-grid" | "inline-table", None) | ("inline", Some("flow-root")) => Display::InlineBlock,
+                ("table", None) => Display::Table,
+                ("table-row-group" | "table-header-group" | "table-footer-group", None) => Display::TableRowGroup,
+                ("table-row", None) => Display::TableRow,
+                ("table-cell", None) => Display::TableCell,
+                ("table-caption", None) => Display::TableCaption,
+                ("table-column" | "table-column-group", None) => Display::None,
+                ("none", _) => Display::None,
+                _ => s.display,
+            }
+        }
+        "color" => match v {
+            Value::Color(c) => s.color = *c,
+            Value::Keyword(k) if k == "currentcolor" => s.color = parent.color,
+            _ => {}
+        },
+        "background-color" => match v {
+            Value::Color(c) => s.background = *c,
+            Value::Keyword(k) if k == "currentcolor" => s.background = s.color,
+            _ => {}
+        },
+        "font-size" => {
+            s.font_size = match (v, kw) {
+                (Value::Length(n, Unit::Percent), _) => parent.font_size * n / 100.0,
+                (Value::Length(n, Unit::Em), _) => parent.font_size * n,
+                (Value::Calc(c), _) => match calc_dim(c, parent.font_size, env) {
+                    d @ Dim::Calc(..) => d.resolve(parent.font_size),
+                    d => d.resolve(0.0),
+                },
+                (_, "xx-small") => 9.0,
+                (_, "x-small") => 10.0,
+                (_, "small") => 13.0,
+                (_, "medium") => 16.0,
+                (_, "large") => 18.0,
+                (_, "x-large") => 24.0,
+                (_, "xx-large") => 32.0,
+                (_, "smaller") => parent.font_size / 1.2,
+                (_, "larger") => parent.font_size * 1.2,
+                _ => len(v, parent.font_size, None, env).unwrap_or(s.font_size),
+            }
+            .max(0.0)
+        }
+        "font-weight" => {
+            s.bold = match v {
+                Value::Number(n) => *n >= 600.0,
+                _ => match kw {
+                    "bold" | "bolder" => true,
+                    "normal" | "lighter" => false,
+                    _ => s.bold,
+                },
+            }
+        }
+        "font-family" => {
+            s.monospace = d.value.iter().any(|v| match v {
+                Value::Keyword(k) => k == "monospace" || k.contains("mono") || k == "courier",
+                Value::Str(t) => t.to_ascii_lowercase().contains("mono") || t.to_ascii_lowercase().contains("courier"),
+                _ => false,
+            });
+        }
+        "text-decoration" | "text-decoration-line" => {
+            if d.value.iter().any(|v| matches!(v, Value::Keyword(k) if k == "underline")) {
+                s.underline = true;
+            } else if d.value.iter().any(|v| matches!(v, Value::Keyword(k) if k == "none")) {
+                s.underline = false;
+            }
+        }
+        "line-height" => {
+            s.line_height = match v {
+                Value::Number(n) => *n,
+                Value::Length(..) | Value::Calc(_) => len(v, fs, Some(fs), env).map(|px| px / fs.max(1e-3)).unwrap_or(1.2),
+                _ => 1.2,
+            }
+        }
+        "text-align" => {
+            s.text_align = match kw {
+                "center" | "-webkit-center" => TextAlign::Center,
+                "right" | "-webkit-right" => TextAlign::Right,
+                "left" | "-webkit-left" => TextAlign::Left,
+                "end" => TextAlign::End,
+                "start" | "justify" => TextAlign::Start,
+                _ => s.text_align,
+            }
+        }
+        "direction" => {
+            s.direction = match kw {
+                "rtl" => Direction::Rtl,
+                "ltr" => Direction::Ltr,
+                _ => s.direction,
+            }
+        }
+        "white-space" | "white-space-collapse" | "text-wrap-mode" => {
+            s.white_space = match kw {
+                "normal" | "collapse" | "wrap" => WhiteSpace::Normal,
+                "nowrap" => WhiteSpace::Nowrap,
+                "pre" | "preserve" => WhiteSpace::Pre,
+                "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
+                "pre-line" | "preserve-breaks" => WhiteSpace::PreLine,
+                _ => s.white_space,
+            }
+        }
+        "vertical-align" => {
+            s.vertical_align = match (v, kw) {
+                (_, "baseline") => VerticalAlign::Baseline,
+                (_, "middle") => VerticalAlign::Middle,
+                (_, "top") => VerticalAlign::Top,
+                (_, "bottom") => VerticalAlign::Bottom,
+                (_, "text-top") => VerticalAlign::TextTop,
+                (_, "text-bottom") => VerticalAlign::TextBottom,
+                (_, "sub") => VerticalAlign::Sub,
+                (_, "super") => VerticalAlign::Super,
+                (Value::Length(n, Unit::Percent), _) => VerticalAlign::Length(n / 100.0 * fs * s.line_height),
+                _ => match len(v, fs, None, env) {
+                    Some(px) => VerticalAlign::Length(px),
+                    None => s.vertical_align,
+                },
+            }
+        }
+        "list-style-type" => {
+            s.list_style = match (v, kw) {
+                (_, "none") => ListStyle::None,
+                (_, "disc") => ListStyle::Disc,
+                (_, "circle") => ListStyle::Circle,
+                (_, "square") => ListStyle::Square,
+                (_, "decimal") => ListStyle::Decimal,
+                (_, "decimal-leading-zero") => ListStyle::DecimalLeadingZero,
+                (_, "lower-alpha" | "lower-latin") => ListStyle::LowerAlpha,
+                (_, "upper-alpha" | "upper-latin") => ListStyle::UpperAlpha,
+                (_, "lower-roman") => ListStyle::LowerRoman,
+                (_, "upper-roman") => ListStyle::UpperRoman,
+                (_, "persian") => ListStyle::Persian,
+                (_, "arabic-indic") => ListStyle::ArabicIndic,
+                (Value::Str(_), _) => ListStyle::Disc,
+                _ => s.list_style,
+            }
+        }
+        "width" => s.width = dim(v, fs, env),
+        "height" => s.height = dim(v, fs, env),
+        "min-width" => s.min_width = dim(v, fs, env),
+        "max-width" => s.max_width = dim(v, fs, env),
+        "min-height" => s.min_height = dim(v, fs, env),
+        "max-height" => s.max_height = dim(v, fs, env),
+        "box-sizing" => s.box_sizing_border = kw == "border-box",
+        "position" => {
+            s.position = match kw {
+                "relative" => Position::Relative,
+                "absolute" => Position::Absolute,
+                "fixed" => Position::Fixed,
+                "sticky" | "-webkit-sticky" => Position::Sticky,
+                "static" => Position::Static,
+                _ => s.position,
+            }
+        }
+        "top" | "right" | "bottom" | "left" => {
+            if let Some(i) = side_index(name, s.direction) {
+                s.inset[i] = if kw == "auto" { None } else { dim(v, fs, env) };
+            }
+        }
+        "float" => {
+            s.float = match kw {
+                "left" => Float::Left,
+                "right" => Float::Right,
+                "inline-start" => {
+                    if s.direction == Direction::Rtl {
+                        Float::Right
+                    } else {
+                        Float::Left
+                    }
+                }
+                "inline-end" => {
+                    if s.direction == Direction::Rtl {
+                        Float::Left
+                    } else {
+                        Float::Right
+                    }
+                }
+                "none" => Float::None,
+                _ => s.float,
+            }
+        }
+        "visibility" => {
+            s.visible = match kw {
+                "hidden" | "collapse" => false,
+                "visible" => true,
+                _ => s.visible,
+            }
+        }
+        "opacity" => {
+            if let Value::Number(n) = v {
+                if *n < 0.05 {
+                    s.transparent = true;
+                }
+            }
+        }
+        "overflow-x" | "overflow-y" => {
+            if matches!(kw, "hidden" | "clip" | "auto" | "scroll") {
+                s.overflow_hidden = true;
+            }
+        }
+        "clip" | "clip-path" => {
+            // `clip: rect(0 0 0 0)` / `clip-path: inset(50%)` — the visually-hidden pattern
+            if let Value::Func(f) = v {
+                let f = f.replace(' ', "");
+                if f.starts_with("rect(0") || f.starts_with("rect(1px,1px,1px,1px") || f.starts_with("inset(50%") || f.starts_with("rect(1px1px1px1px") {
+                    s.transparent = true;
+                }
+            }
+        }
+        "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => {
+            // masks are not supported: an element painted through an icon mask would show as a solid
+            // block of its background colour, so its background is suppressed instead
+            if d.value
+                .iter()
+                .any(|v| matches!(v, Value::Func(f) if f.starts_with("url(") || f.contains("gradient(")))
+            {
+                s.masked = true;
+            }
+        }
+        "flex-direction" => {
+            s.flex_direction = match kw {
+                "row" => FlexDirection::Row,
+                "row-reverse" => FlexDirection::RowReverse,
+                "column" => FlexDirection::Column,
+                "column-reverse" => FlexDirection::ColumnReverse,
+                _ => s.flex_direction,
+            }
+        }
+        "flex-wrap" => s.flex_wrap = matches!(kw, "wrap" | "wrap-reverse"),
+        "justify-content" => {
+            s.justify_content = match kw {
+                "flex-start" | "start" | "left" | "normal" | "stretch" => Justify::Start,
+                "flex-end" | "end" | "right" => Justify::End,
+                "center" => Justify::Center,
+                "space-between" => Justify::SpaceBetween,
+                "space-around" => Justify::SpaceAround,
+                "space-evenly" => Justify::SpaceEvenly,
+                _ => s.justify_content,
+            }
+        }
+        "align-items" => {
+            if let Some(a) = align_kw(kw) {
+                s.align_items = a
+            }
+        }
+        "align-self" => s.align_self = if kw == "auto" { None } else { align_kw(kw).or(s.align_self) },
+        "flex-grow" => {
+            if let Value::Number(n) = v {
+                s.flex_grow = n.max(0.0)
+            }
+        }
+        "flex-shrink" => {
+            if let Value::Number(n) = v {
+                s.flex_shrink = n.max(0.0)
+            }
+        }
+        "flex-basis" => s.flex_basis = if matches!(kw, "auto" | "content") { None } else { dim(v, fs, env) },
+        "row-gap" | "grid-row-gap" => s.row_gap = len(v, fs, None, env).unwrap_or(0.0),
+        "column-gap" | "grid-column-gap" => s.column_gap = len(v, fs, None, env).unwrap_or(0.0),
+        "order" => {
+            if let Value::Number(n) = v {
+                s.order = *n as i32
+            }
+        }
+        "clear" => {
+            s.clear = match kw {
+                "left" => 1,
+                "right" => 2,
+                "both" => 3,
+                "inline-start" => {
+                    if s.direction == Direction::Rtl {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                "inline-end" => {
+                    if s.direction == Direction::Rtl {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                _ => 0,
+            }
+        }
+        "caption-side" => s.caption_bottom = kw == "bottom",
+        "border-spacing" => s.border_spacing = len(v, fs, None, env).unwrap_or(s.border_spacing),
+        "border-collapse" => {
+            if kw == "collapse" {
+                s.border_spacing = 0.0;
+            }
+        }
+        n if n.starts_with("border-") && (n.ends_with("-width") || n.ends_with("-style") || n.ends_with("-color")) => {
+            let side = &n[7..n.len() - 6];
+            let Some(i) = side_index(side, s.direction) else { return };
+            match &n[n.len() - 5..] {
+                "width" => {
+                    s.border_spec[i] = match kw {
+                        "thin" => 1.0,
+                        "medium" => 3.0,
+                        "thick" => 5.0,
+                        _ => len(v, fs, None, env).unwrap_or(s.border_spec[i]).max(0.0),
+                    }
+                }
+                "style" => {
+                    s.border_style[i] = match kw {
+                        "none" | "hidden" => BorderStyle::None,
+                        "dashed" => BorderStyle::Dashed,
+                        "dotted" => BorderStyle::Dotted,
+                        "double" => BorderStyle::Double,
+                        _ => BorderStyle::Solid,
+                    }
+                }
+                _ => {
+                    s.border_color[i] = match v {
+                        Value::Color(c) => Some(*c),
+                        _ => None,
+                    }
+                }
+            }
+        }
+        n if n.starts_with("margin-") || n.starts_with("padding-") => {
+            let Some((prop, side)) = n.split_once('-') else { return };
+            let Some(i) = side_index(side, s.direction) else { return };
+            let val = if kw == "auto" {
+                f32::NAN
+            } else {
+                // percentages of the containing block width are not known here; treated as 0
+                len(v, fs, None, env).unwrap_or(0.0)
+            };
+            if prop == "margin" {
+                s.margin[i] = val
+            } else if !val.is_nan() {
+                s.padding[i] = val.max(0.0)
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn styled(html: &str) -> (Document, StyleMap) {
+        let doc = Document::parse(html);
+        let mut eng = StyleEngine::default();
+        for s in author_sheets(&doc) {
+            eng.add_sheet(s);
+        }
+        let m = eng.compute(&doc);
+        (doc, m)
+    }
+
+    #[test]
+    fn cascade_specificity_and_inherit() {
+        let (d, m) = styled("<style>p{color:red} .x{color:blue} div p{font-size:2em}</style><div><p class=x>hi</p></div>");
+        let p = d.find("p").unwrap();
+        let s = m.get(p).unwrap();
+        assert_eq!(s.color, Color::rgb(0, 0, 255));
+        assert_eq!(s.font_size, 32.0);
+        assert_eq!(s.display, Display::Block);
+        let text = d.get(p).children[0];
+        assert_eq!(m.get(text).unwrap().color, Color::rgb(0, 0, 255));
+    }
+
+    #[test]
+    fn inline_and_important() {
+        let (d, m) = styled("<style>p{color:red!important}</style><p style='color:blue;margin:0 auto'>x</p>");
+        let s = m.get(d.find("p").unwrap()).unwrap();
+        assert_eq!(s.color, Color::rgb(255, 0, 0));
+        assert!(s.margin[1].is_nan());
+    }
+
+    #[test]
+    fn display_none_skips_subtree() {
+        let (d, m) = styled("<p>a</p><div style='display:none'><span>z</span></div>");
+        assert!(m.get(d.find("span").unwrap()).is_none());
+    }
+
+    #[test]
+    fn structural_attr_hover_media() {
+        let html = r#"<style>
+            li:first-child{color:red} li:last-child{color:blue} li:nth-child(2){font-size:20px}
+            a[href$=".pdf"]{color:green} a[rel~=me]{font-weight:bold} [data-x]{line-height:2}
+            p:hover{color:orange}
+            @media (max-width: 500px){ ul{padding-left:0} }
+            @media (prefers-color-scheme: dark){ body{background:black} }
+        </style><ul><li>a<li>b<li>c</ul><a href="x.pdf" rel="me friend" data-x>f</a><p><span>h</span></p>"#;
+        let doc = Document::parse(html);
+        let mut eng = StyleEngine::default();
+        for s in author_sheets(&doc) {
+            eng.add_sheet(s);
+        }
+        let lis: Vec<NodeId> = (0..doc.nodes.len() as u32).map(NodeId).filter(|&n| doc.tag(n) == Some("li")).collect();
+        let span = doc.find("span").unwrap();
+        eng.hover = Some(span);
+        eng.media = MediaEnv {
+            width: 400.0,
+            dark: true,
+            ..MediaEnv::default()
+        };
+        let m = eng.compute(&doc);
+        assert_eq!(m.get(lis[0]).unwrap().color, Color::rgb(255, 0, 0));
+        assert_eq!(m.get(lis[2]).unwrap().color, Color::rgb(0, 0, 255));
+        assert_eq!(m.get(lis[1]).unwrap().font_size, 20.0);
+        let a = m.get(doc.find("a").unwrap()).unwrap();
+        assert_eq!(a.color, Color::rgb(0, 128, 0));
+        assert!(a.bold);
+        assert_eq!(a.line_height, 2.0);
+        assert_eq!(
+            m.get(doc.find("p").unwrap()).unwrap().color,
+            Color::rgb(255, 165, 0),
+            "ancestor of hovered matches :hover"
+        );
+        assert_eq!(m.get(doc.find("ul").unwrap()).unwrap().padding[3], 0.0);
+        assert_eq!(m.get(doc.find("body").unwrap()).unwrap().background, Color::BLACK);
+        // light + wide: media rules off, no hover
+        eng.hover = None;
+        eng.media = MediaEnv {
+            width: 900.0,
+            dark: false,
+            ..MediaEnv::default()
+        };
+        let m = eng.compute(&doc);
+        assert_eq!(m.get(doc.find("ul").unwrap()).unwrap().padding[3], 40.0);
+        assert_eq!(m.get(doc.find("p").unwrap()).unwrap().color, Color::BLACK);
+        assert_eq!(m.get(doc.find("body").unwrap()).unwrap().background, Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn dir_attribute_and_min_max() {
+        let (d, m) = styled("<style>div{max-width:50%;min-height:10px}</style><div dir=rtl><p>x</p></div>");
+        let p = m.get(d.find("p").unwrap()).unwrap();
+        assert_eq!(p.direction, Direction::Rtl);
+        let div = m.get(d.find("div").unwrap()).unwrap();
+        assert_eq!(div.max_width, Some(Dim::Pct(50.0)));
+        assert_eq!(div.min_height, Some(Dim::Px(10.0)));
+    }
+
+    #[test]
+    fn child_combinator() {
+        let (d, m) = styled("<style>div>b{color:red}</style><div><i><b>x</b></i></div>");
+        assert_eq!(m.get(d.find("b").unwrap()).unwrap().color, Color::BLACK);
+    }
+
+    #[test]
+    fn siblings_not_vars_and_lists() {
+        let (d, m) = styled(
+            r#"<style>
+            :root { --accent: #ff0000; --pad: 6px }
+            h2 + p { color: var(--accent) }
+            h2 ~ p { font-size: 20px }
+            p:not(.x, #y) { line-height: 2 }
+            div { padding: var(--pad) var(--nope, 3px); border-bottom: 2px solid; border-top-color: blue }
+            span { border: 1px dotted green; display: flex }
+            .z { display: flex } .z > b { margin-inline-start: 4px }
+            ol.p { list-style: persian inside }
+            </style><h2>t</h2><p id=a>1</p><p class=x>2</p><div>d</div><span>s</span><ol class=p><li>i</li></ol><div class=z dir=rtl><b>b</b></div>"#,
+        );
+        let ps: Vec<NodeId> = (0..d.nodes.len() as u32).map(NodeId).filter(|&n| d.tag(n) == Some("p")).collect();
+        let p0 = m.get(ps[0]).unwrap();
+        let p1 = m.get(ps[1]).unwrap();
+        assert_eq!(p0.color, Color::rgb(255, 0, 0), "adjacent sibling + var()");
+        assert_eq!(p1.color, Color::BLACK);
+        assert_eq!((p0.font_size, p1.font_size), (20.0, 20.0), "general sibling");
+        assert_eq!((p0.line_height, p1.line_height), (2.0, 1.2), ":not(.x, #y)");
+        let div = m.get(d.find("div").unwrap()).unwrap();
+        assert_eq!(div.padding, [6.0, 3.0, 6.0, 3.0], "var() with fallback");
+        assert_eq!(div.border, [0.0, 0.0, 2.0, 0.0], "border-style none → width 0");
+        assert_eq!(div.border_color_of(2), Color::BLACK, "currentColor");
+        let span = m.get(d.find("span").unwrap()).unwrap();
+        assert_eq!(span.border, [1.0; 4]);
+        assert_eq!(span.display, Display::Flex);
+        let li = m.get(d.find("li").unwrap()).unwrap();
+        assert_eq!((li.display, li.list_style), (Display::ListItem, ListStyle::Persian));
+        let b = m.get(d.find("b").unwrap()).unwrap();
+        assert_eq!(b.display, Display::Block, "flex items are blockified");
+        assert_eq!(b.margin[1], 4.0, "margin-inline-start maps to right in RTL");
+    }
+
+    #[test]
+    fn rule_index_keeps_cascade_order() {
+        // same specificity: later rule wins even when filed in different buckets
+        let (d, m) = styled("<style>.a{color:red} p{color:blue} p.a{font-size:10px} .a{font-size:12px} #i{color:green} *{line-height:3}</style><p class=a>x</p><p id=i class=a>y</p>");
+        let ps: Vec<NodeId> = (0..d.nodes.len() as u32).map(NodeId).filter(|&n| d.tag(n) == Some("p")).collect();
+        let a = m.get(ps[0]).unwrap();
+        assert_eq!(a.color, Color::rgb(255, 0, 0), ".a beats p by specificity");
+        assert_eq!(a.font_size, 10.0, "p.a beats .a");
+        assert_eq!(a.line_height, 3.0);
+        assert_eq!(m.get(ps[1]).unwrap().color, Color::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn ancestor_bloom_never_rejects_a_match() {
+        let (d, m) = styled(
+            "<style>.x + p b{color:red} div.outer > p i{color:blue} #top .deep u{color:green} .nope u{font-size:40px}</style><div id=top class=outer><span class=x>s</span><p><b>b</b><i>i</i><span class=deep><u>u</u></span></p></div>",
+        );
+        let c = |t: &str| m.get(d.find(t).unwrap()).unwrap().color;
+        assert_eq!(c("b"), Color::rgb(255, 0, 0), "sibling compound is not an ancestor requirement");
+        assert_eq!(c("i"), Color::rgb(0, 0, 255));
+        assert_eq!(c("u"), Color::rgb(0, 128, 0));
+        assert_eq!(m.get(d.find("u").unwrap()).unwrap().font_size, 16.0, "missing ancestor class rejected");
+    }
+}

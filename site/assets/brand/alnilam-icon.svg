@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="t">
+  <title id="t">Alnilam — the middle star of Orion's belt</title>
+  <defs>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#F4F6FF" stop-opacity="0.95"/>
+      <stop offset="0.35" stop-color="#7FB2FF" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#3D7BFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#BFD6FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="#0B1026"/>
+  <circle cx="128" cy="128" r="112" fill="url(#glow)"/>
+  <!-- the belt: Alnitak and Mintaka, quiet companions -->
+  <circle cx="44" cy="188" r="9" fill="#7FB2FF" opacity="0.85"/>
+  <circle cx="212" cy="68" r="9" fill="#7FB2FF" opacity="0.85"/>
+  <!-- Alnilam: four-point star -->
+  <path d="M128 22 C136 98 158 120 234 128 C158 136 136 158 128 234 C120 158 98 136 22 128 C98 120 120 98 128 22 Z" fill="url(#core)"/>
+  <circle cx="128" cy="128" r="14" fill="#FFFFFF"/>
+</svg>

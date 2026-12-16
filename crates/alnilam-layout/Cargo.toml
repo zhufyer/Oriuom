@@ -1,0 +1,15 @@
+[package]
+name = "alnilam-layout"
+description = "Block and inline layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+alnilam-css = { path = "../alnilam-css" }
+alnilam-dom = { path = "../alnilam-dom" }
+alnilam-style = { path = "../alnilam-style" }
+alnilam-text = { path = "../alnilam-text" }

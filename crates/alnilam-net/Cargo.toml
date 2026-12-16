@@ -1,0 +1,17 @@
+[package]
+name = "alnilam-net"
+description = "شبکه: کلاینت HTTP/1.1 روی TLS (rustls)، فشرده‌سازی، کش حافظه، تشخیص encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+url = "2.5"
+flate2 = "1"
+brotli-decompressor = "5"
+encoding_rs = "0.8"

@@ -1,0 +1,101 @@
+# Changelog
+
+All notable changes to Oriuom and the Alnilam engine. Versions follow
+[Semantic Versioning](https://semver.org/); while the version is `0.x`, any release
+may contain breaking changes.
+
+## [0.3.0] — 2026-12-16 · Sprint 3 — "the engine goes online"
+
+First public, source-available release. Engine **Alnilam 0.3.0**, browser **Oriuom 0.3.0**.
+
+### Added
+- **Networking (`alnilam-net`)**: own HTTP/1.1 client over TLS (rustls, ring,
+  webpki roots), redirects, chunked transfer, gzip/deflate/brotli decoding,
+  in-memory cache, charset detection (`encoding_rs`), `HTTP(S)_PROXY`/`NO_PROXY` support.
+- **Load pages from the web**: `oriuom-shell` accepts `http(s)://` URLs directly.
+- **External CSS** via `<link rel=stylesheet>` and `@import`, plus `@supports`,
+  `var()` custom properties and `calc()`.
+- **Network images** (PNG/JPEG) fetched in parallel.
+- **Preload scanner**: stylesheets and images are discovered and requested while parsing.
+- **Lists**: `list-style` markers (disc, circle, square, decimal and more), nested lists.
+- **Flexbox (basic)**: row/column, wrap, `justify-content`, `align-items`, `gap`, `flex-grow/shrink/basis`.
+- **Tables**: auto table layout, `colspan`, borders, cell padding.
+- **Floats**: left/right floats with text wrapping and `clear`.
+- `white-space`, `vertical-align`, sibling combinators (`+`, `~`), `:not()`, `:is()`,
+  structural pseudo-classes; paired-bracket handling in bidi.
+- `--max-height` cap for very tall pages (default 30000px, max 60000px).
+- Branding (`brand/`), user guides, screenshots gallery, GitHub Pages site.
+
+### Changed
+- **Performance**: rule index + ancestor Bloom filter in the cascade; Latin benchmark
+  style ~40ms → ~21ms, layout ~48ms → ~25–28ms, display list ~11ms → ~3.5ms.
+- **License changed from MPL-2.0 to PolyForm Noncommercial 1.0.0** (source-available;
+  commercial use requires a separate license — see `COMMERCIAL.md`).
+
+### Quality
+- 63 tests passing (62 unit tests + html5lib tokenizer harness with 2,488 cases),
+  `rustfmt` and `clippy -D warnings` clean, `forbid(unsafe_code)` in every crate.
+
+### Known limitations
+- No JavaScript, no interactive window yet (renders pages to PNG images).
+- No SVG, WebP/AVIF/GIF, `srcset`, `background-image`; no CSS Grid; approximate
+  `position: absolute`; no `z-index`/stacking contexts; no `::before`/`::after`; no web fonts.
+
+## [0.2.0] · Sprint 2 — Persian text, inline layout and images
+
+### Added
+- **Persian/Arabic text shaping** with rustybuzz (`alnilam-text`): joined letters,
+  ZWNJ (half-space), ligatures, kerning. **Vazirmatn** font embedded; automatic
+  per-word fallback (DejaVu for Latin, Vazirmatn for Arabic script).
+- **RTL & bidi**: Unicode Bidirectional Algorithm (UAX #9) with per-line reordering,
+  `direction: rtl`, `dir="rtl"`, `text-align: start/end`.
+- **`inline-block`** with shrink-to-fit width; inline padding/border/background across lines.
+- **Selectors**: `:hover`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()`,
+  `:root`, all attribute selectors.
+- **`@media`** queries (width/height, `prefers-color-scheme`, `not`/`only`/`and`).
+- Margin collapsing (parent–child), min/max width/height, percentage widths.
+- **Images**: PNG and JPEG decoding in parallel (`alnilam-image`), `data:` URLs, intrinsic sizing.
+- **html5lib-tests** tokenizer harness (59% pass, ratcheted baseline).
+- **CI** on GitHub Actions: fmt, clippy, tests on Linux/macOS/Windows, sample renders.
+- Shell flags `--dark`, `--hover ID`, `--height`. 43 tests passing.
+
+## [0.1.0] · Sprint 1 — first complete pipeline
+
+### Added
+- Engine named **Alnilam**; crates renamed to `alnilam-*`.
+- Streaming HTML tokenizer (state machine) and tree builder with implied tags.
+- Arena-based DOM.
+- CSS parser: type/class/id/descendant/child selectors, specificity, `!important`,
+  shorthands, colors, units.
+- Style: full cascade (UA < author < inline < important), inheritance, em/rem/%.
+- Layout: block flow, auto margins, margin collapsing, line breaking, `text-align`.
+- Paint: display list, parallel banded software rasterizer, real fonts, PNG output.
+- 19 unit tests.
+
+---
+
+# تغییرات (فارسی)
+
+## [0.3.0] — ۲۵ آذر ۱۴۰۵ · اسپرینت ۳ — «موتور آنلاین می‌شود»
+نخستین انتشار عمومی (کد در دسترس). موتور **Alnilam 0.3.0** و مرورگر **Oriuom 0.3.0**.
+- **شبکه**: کلاینت HTTP/1.1 اختصاصی روی TLS (rustls)، redirect، chunked، فشرده‌سازی gzip/deflate/brotli، کش حافظه، تشخیص charset، پشتیبانی از پروکسی.
+- بارگذاری مستقیم صفحات از اینترنت با `oriuom-shell`.
+- **CSS خارجی** (`<link>` و `@import`)، `@supports`، `var()` و `calc()`.
+- **تصاویر شبکه‌ای** (PNG/JPEG) به‌صورت موازی؛ **preload scanner** برای کشف زودهنگام منابع.
+- **فهرست‌ها** با مارکر، **Flexbox پایه**، **جدول‌ها**، **float** با پیچش متن.
+- **کارایی**: style لاتین از ~۴۰ به ~۲۱ میلی‌ثانیه و layout از ~۴۸ به ~۲۵–۲۸ میلی‌ثانیه.
+- **تغییر مجوز** از MPL-2.0 به PolyForm Noncommercial 1.0.0 (استفاده‌ی تجاری فقط با مجوز جداگانه).
+- ۶۳ تست سبز. محدودیت‌ها: هنوز جاوااسکریپت و پنجره‌ی تعاملی ندارد؛ SVG، Grid و فونت‌های وب پشتیبانی نمی‌شوند.
+
+## [0.2.0] · اسپرینت ۲ — متن فارسی، inline و تصاویر
+- **شکل‌دهی متن فارسی** با rustybuzz، اتصال حروف، نیم‌فاصله؛ فونت **وزیرمتن** جاسازی‌شده.
+- **راست‌به‌چپ و bidi** (الگوریتم دوجهتی یونیکد)، `direction: rtl`.
+- `inline-block`، selectorهای جدید (`:hover`، `:nth-child` و صفت‌ها)، `@media`.
+- تصاویر PNG/JPEG، آزمون‌های html5lib، **CI** روی لینوکس/مک/ویندوز. ۴۳ تست سبز.
+
+## [0.1.0] · اسپرینت ۱ — نخستین پایپ‌لاین کامل
+- نام‌گذاری موتور: **Alnilam**.
+- توکنایزر و پارسر HTML، DOM آرنایی، پارسر CSS، cascade و ارث‌بری.
+- layout بلوکی و شکستن خط، display list و rasterizer موازی، خروجی PNG. ۱۹ تست سبز.
+
+[0.3.0]: https://github.com/zhufyer/Oriuom/releases/tag/v0.3.0

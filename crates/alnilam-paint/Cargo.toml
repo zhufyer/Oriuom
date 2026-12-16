@@ -1,0 +1,17 @@
+[package]
+name = "alnilam-paint"
+description = "Display list, parallel tile rasterizer, text rendering, PNG output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+alnilam-css = { path = "../alnilam-css" }
+alnilam-layout = { path = "../alnilam-layout" }
+alnilam-dom = { path = "../alnilam-dom" }
+alnilam-image = { path = "../alnilam-image" }
+alnilam-text = { path = "../alnilam-text" }
+miniz_oxide = "0.8"
