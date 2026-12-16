@@ -4,10 +4,10 @@ All notable changes to Oriuom and the Alnilam engine. Versions follow
 [Semantic Versioning](https://semver.org/); while the version is `0.x`, any release
 may contain breaking changes.
 
-## [0.5.0] — unreleased (in progress) · Sprint 5 — "modern layout"
+## [0.5.0] — unreleased · Sprint 5 — "modern layout"
 
-Engine **Alnilam 0.5.0**, browser **Oriuom 0.5.0**. Work in progress on branch `sprint-5`;
-this entry grows with each checkpoint.
+Engine **Alnilam 0.5.0**, browser **Oriuom 0.5.0**. Sprint complete on branch `sprint-5`
+(98 tests); not yet merged or released.
 
 ### Added
 - **CSS Grid Layout** (`display: grid | inline-grid`):
@@ -64,6 +64,9 @@ this entry grows with each checkpoint.
 - `examples/sticky.html`: sticky header and sidebar, z-index, opacity groups, transforms, fixed footer.
 
 ### Fixed
+- python.org: news and event dates no longer overlap their titles. An absolutely positioned
+  box placed just before an inline-block was captured by the inline-block's isolated layout
+  and positioned against the wrong containing block; regression test added.
 - Absolutely positioned boxes with a shrink-to-fit width (e.g. `left: 50%; transform:
   translate(-50%, -50%)` centring) were as narrow as their padding: their own text was skipped
   as "out of flow" because text nodes share their parent's style.
@@ -74,6 +77,8 @@ this entry grows with each checkpoint.
 ### Changed
 - `justify-content` / `align-content` now keep `normal`/`stretch` distinct from `start`
   (`Justify::Stretch`); flexbox treats it as `start` as before.
+- Screenshots: `screenshots/v0.5.0/` now covers rust-lang.org, English and Persian Wikipedia,
+  python.org, MDN, Hacker News and the grid demo, with v0.4.0 / v0.5.0 pairs in `compare/`.
 - The README and the website are English-only; the Persian README moved to `docs/README.fa.md`.
 
 ## [0.4.0] — 2026-12-16 · Sprint 4 — "pictures, layers and decorations"

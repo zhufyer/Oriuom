@@ -9,10 +9,17 @@ Rendered on 2026-12-16 from the live sites. Pages change over time, so a re-rend
 may look different. Third-party page content belongs to its owners (see
 [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)).
 
-## v0.5.0 — Sprint 5 (CSS Grid, streaming, sticky & stacking) · in progress
+## v0.5.0 — Sprint 5 (CSS Grid, streaming, sticky & stacking, presentational attributes)
+
+Rendered on 2026-12-17. Side-by-side v0.4.0 / v0.5.0 pairs are in [`v0.5.0/compare/`](v0.5.0/compare/).
 
 | Page | Preview | What changed since v0.4.0 | Notes |
 |---|---|---|---|
+| [rust-lang.org](https://www.rust-lang.org) | [<img src="v0.5.0/rust-lang.png" width="240">](v0.5.0/rust-lang.png) | Unchanged layout ([compare](v0.5.0/compare/rust-lang.png)) | Language `<select>` still shows as text |
+| [en.wikipedia — Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) | [<img src="v0.5.0/en-wikipedia.png" width="240">](v0.5.0/en-wikipedia.png) | **Vector 2022 grid layout**: title above the article, infobox beside the text ([compare](v0.5.0/compare/en-wikipedia.png)) | |
+| [fa.wikipedia — Rust article](https://fa.wikipedia.org/wiki/%D8%B1%D8%A7%D8%B3%D8%AA_(%D8%B2%D8%A8%D8%A7%D9%86_%D8%A8%D8%B1%D9%86%D8%A7%D9%85%D9%87%E2%80%8C%D9%86%D9%88%DB%8C%D8%B3%DB%8C)) | [<img src="v0.5.0/fa-wikipedia.png" width="240">](v0.5.0/fa-wikipedia.png) | Same grid page layout, right-to-left ([compare](v0.5.0/compare/fa-wikipedia.png)) | |
+| [python.org](https://www.python.org) | [<img src="v0.5.0/python.png" width="240">](v0.5.0/python.png) | **News and event dates no longer overlap their titles** ([compare](v0.5.0/compare/python.png)) | Search field and "Socialize" menu still drawn open (needs JavaScript) |
+| [Hacker News](https://news.ycombinator.com) | [<img src="v0.5.0/hacker-news.png" width="240">](v0.5.0/hacker-news.png) | **Orange header bar** and beige story table from `bgcolor`/`width`/`cellpadding`; list no longer centred (quirks-mode table `text-align`) ([compare](v0.5.0/compare/hacker-news.png)) | Story rows a little taller than in Chrome; table not centred inside `<center>` |
 | [MDN — grid-template-columns](https://developer.mozilla.org/en-US/docs/Web/CSS/grid-template-columns) | [<img src="v0.5.0/mdn.png" width="240">](v0.5.0/mdn.png) | **Three-column grid layout** (sidebar, article, table of contents) from named grid lines and `display: contents` | The interactive "Try it" example is a web component (needs JavaScript) |
 | [examples/grid.html](../examples/grid.html) | [<img src="v0.5.0/grid-demo.png" width="240">](v0.5.0/grid-demo.png) | Grid areas, `repeat(auto-fill, minmax())`, spans, negative lines, `place-items` | Local demo page |
 | [examples/sticky.html](../examples/sticky.html) | [<img src="v0.5.0/sticky-demo.png" width="240">](v0.5.0/sticky-demo.png) | `position: sticky` header and sidebar, `z-index`, `opacity` stacking contexts, `transform`, fixed footer. Left: `--scroll-y 0`, right: `--scroll-y 700` (viewport 900×600) | Local demo page |
