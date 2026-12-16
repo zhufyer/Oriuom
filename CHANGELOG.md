@@ -13,6 +13,10 @@ may contain breaking changes.
   resampled with bilinear filtering (antialiased edges, nested opacity and clips work inside).
   Angles accept `deg`, `rad`, `grad`, `turn`. Example: `examples/transforms.html`
   (`screenshots/v0.6.0/transforms.png`).
+- **`<center>` / `text-align: -webkit-center`** now centres block-level children (tables, divs)
+  that have no `auto` horizontal margins, as WebKit/Blink do; `align=center` on `div`, `p`,
+  headings and table cells maps to it. Hacker News' 85%-wide main table is now centred
+  (`screenshots/v0.6.0/hn-center.png`).
 
 ## [0.5.0] — unreleased · Sprint 5 — "modern layout"
 

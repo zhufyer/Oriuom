@@ -892,6 +892,15 @@ impl<'a> Ctx<'a> {
         self.styles.get(n)
     }
 
+    /// The parent of `n` has `text-align: -webkit-center` (it centres its block children).
+    fn parent_webkit_centers(&self, n: NodeId) -> bool {
+        self.doc
+            .get(n)
+            .parent
+            .and_then(|p| self.style(p))
+            .is_some_and(|ps| ps.text_align == TextAlign::WebkitCenter)
+    }
+
     /// Children of `n` with `display: contents` elements replaced by their own children (recursively).
     fn flat_children(&self, n: NodeId) -> std::borrow::Cow<'a, [NodeId]> {
         let doc = self.doc;
@@ -1119,6 +1128,9 @@ impl<'a> Ctx<'a> {
             x + avail_w - mr - border_w
         } else if m[1].is_nan() && m[3].is_nan() {
             x + (avail_w - border_w) / 2.0
+        } else if !m[1].is_nan() && !m[3].is_nan() && !matches!(s.position, Position::Absolute | Position::Fixed) && self.parent_webkit_centers(n) {
+            // `<center>` / `text-align: -webkit-center` centres block children (WebKit/Blink)
+            x + ml + ((avail_w - ml - mr - border_w) / 2.0).max(0.0)
         } else if m[3].is_nan() || (rtl && !m[1].is_nan()) {
             x + avail_w - mr - border_w
         } else {
@@ -2095,7 +2107,7 @@ impl<'a> Ctx<'a> {
         let align = match (block.text_align, base_rtl) {
             (TextAlign::Start, false) | (TextAlign::End, true) | (TextAlign::Left, _) => TextAlign::Left,
             (TextAlign::Start, true) | (TextAlign::End, false) | (TextAlign::Right, _) => TextAlign::Right,
-            (TextAlign::Center, _) => TextAlign::Center,
+            (TextAlign::Center | TextAlign::WebkitCenter, _) => TextAlign::Center,
         };
         let strut = Self::text_metrics(self.fm, block);
         // one shared buffer for every word of this run (fragments slice into it)
@@ -3538,6 +3550,26 @@ mod tests {
             .position(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == 50.0));
         assert!(child.is_some_and(|c| c > at && c < end));
         assert_eq!(box_w(&r, 201.0).y, 100.0);
+    }
+
+    #[test]
+    fn center_element_centres_block_children() {
+        // Hacker News: a quirks-mode page whose 85% main table sits in <center>
+        let html = "<html><body style='margin:0'><center>\
+            <table width=85% cellpadding=0 cellspacing=0><tr><td>hi</td></tr></table>\
+            <div style='width:200px;height:10px;margin-left:10px'></div>\
+            <p style='width:300px;height:10px;margin:0 auto 0 0'></p></center>\
+            <div align=center><div style='width:100px;height:10px'></div></div>\
+            <div style='text-align:center'><div style='width:101px;height:10px'></div></div></body></html>";
+        let r = run(html, 1000.0);
+        let t = box_w(&r, 850.0);
+        assert!((t.x - 75.0).abs() < 0.5, "main table centred: {t:?}");
+        // margins count: centred within the space they leave
+        assert_eq!(box_w(&r, 200.0).x, 10.0 + (1000.0 - 10.0 - 200.0) / 2.0);
+        // an explicit auto margin keeps its normal meaning
+        assert_eq!(box_w(&r, 300.0).x, 0.0);
+        assert_eq!(box_w(&r, 100.0).x, 450.0, "align=center centres block children");
+        assert_eq!(box_w(&r, 101.0).x, 0.0, "plain text-align:center does not");
     }
 
     #[test]

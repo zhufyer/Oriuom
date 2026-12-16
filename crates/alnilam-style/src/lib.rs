@@ -64,7 +64,7 @@ input[type=checkbox], input[type=radio] { min-width: 13px; width: 13px; height: 
 img { vertical-align: baseline }
 [dir=rtl] { direction: rtl }
 [dir=ltr] { direction: ltr }
-center { text-align: center }
+center { text-align: -webkit-center }
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +125,9 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+    /// `-webkit-center` (`<center>`, `align=center`): centres inline content like `center`, and
+    /// also centres block-level children that have no `auto` horizontal margins.
+    WebkitCenter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1032,7 +1035,7 @@ fn presentational_hints(doc: &Document, id: NodeId, e: &ElementData) -> String {
             "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
         ) {
             let v = match a.as_str() {
-                "center" | "middle" => "center",
+                "center" | "middle" => "-webkit-center",
                 "left" => "left",
                 "right" => "right",
                 "justify" => "justify",
@@ -1778,7 +1781,8 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
         }
         "text-align" => {
             s.text_align = match kw {
-                "center" | "-webkit-center" => TextAlign::Center,
+                "center" => TextAlign::Center,
+                "-webkit-center" => TextAlign::WebkitCenter,
                 "right" | "-webkit-right" => TextAlign::Right,
                 "left" | "-webkit-left" => TextAlign::Left,
                 "end" => TextAlign::End,
