@@ -1333,11 +1333,14 @@ impl<'a> Ctx<'a> {
         }
         // lay out at the origin to learn the size
         let saved = std::mem::take(&mut self.out);
+        // abs boxes queued by the enclosing inline content stay with it (not this isolated subtree)
+        let outer_abs_queue = std::mem::take(&mut self.abs_queue);
         self.iso += 1;
         let r = self.block(n, 0.0, mt, cw, None, true);
         self.flush_abs_queue();
         self.flush_isolated();
         self.iso -= 1;
+        self.abs_queue.extend(outer_abs_queue);
         let frags = std::mem::replace(&mut self.out, saved);
         let (bx0, bw) = match frags.first() {
             Some(Fragment::Box { border_box, .. }) => (border_box.x, border_box.w),
@@ -1672,11 +1675,14 @@ impl<'a> Ctx<'a> {
             Self::clamp_w(s, content, avail_w) + extra
         };
         let saved = std::mem::take(&mut self.out);
+        // abs boxes queued by the enclosing inline content stay with it (not this isolated subtree)
+        let outer_abs_queue = std::mem::take(&mut self.abs_queue);
         self.iso += 1;
         let r = self.block(n, ml, mt, avail_w, Some(border_w), true);
         self.flush_abs_queue();
         self.flush_isolated();
         self.iso -= 1;
+        self.abs_queue.extend(outer_abs_queue);
         let frags = std::mem::replace(&mut self.out, saved);
         (frags, ml + border_w + mr, mt + r.border_h + mb)
     }
@@ -1777,11 +1783,14 @@ impl<'a> Ctx<'a> {
                 self.push_item(col, n, ItemKind::Break, st, false);
                 let saved = std::mem::take(&mut self.out);
                 let mt = nz(st.margin[0]);
+                // abs boxes queued by the enclosing inline content stay with it (not this isolated subtree)
+                let outer_abs_queue = std::mem::take(&mut self.abs_queue);
                 self.iso += 1;
                 let r = self.block(n, 0.0, mt, avail_w, None, true);
                 self.flush_abs_queue();
                 self.flush_isolated();
                 self.iso -= 1;
+                self.abs_queue.extend(outer_abs_queue);
                 let frags = std::mem::replace(&mut self.out, saved);
                 let h = mt + r.border_h + nz(st.margin[2]);
                 self.push_item(col, n, ItemKind::Atomic { frags, w: avail_w, h }, st, false);
@@ -3384,6 +3393,21 @@ mod tests {
         assert!(b.w > 100.0, "shrink-to-fit width {}", b.w);
         let t = texts(&r);
         assert!(!t.is_empty() && t.iter().all(|w| w.2 == t[0].2), "one line: {t:?}");
+    }
+
+    #[test]
+    fn absolute_before_inline_block_uses_its_own_containing_block() {
+        // python.org news list: an absolutely positioned <time> followed by an inline-block link.
+        // The link is laid out in isolation; the <time> must not be captured by it.
+        let html = "<body style='margin:0'><ul style='margin:0;padding:0;width:400px'>\
+            <li style='position:relative;padding-left:112px;list-style:none'>\
+            <time style='position:absolute;top:50%;left:0;width:51px;height:10px;display:block'></time> \
+            <a style='display:inline-block;width:200px;height:60px'></a></li></ul>";
+        let r = run(html, 600.0);
+        let t = box_w(&r, 51.0);
+        assert_eq!(t.x, 0.0, "left: 0 of the li");
+        let li = box_w(&r, 400.0);
+        assert!((t.y - (li.y + li.h / 2.0)).abs() < 0.5, "top: 50% of the li ({t:?} in {li:?})");
     }
 
     #[test]

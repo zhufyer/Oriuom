@@ -830,6 +830,8 @@ impl<'a> Ctx<'a> {
         for it in &items {
             let aw = area_w(it);
             let saved = std::mem::take(&mut self.out);
+            // abs boxes queued by the enclosing inline content stay with it (not this isolated subtree)
+            let outer_abs_queue = std::mem::take(&mut self.abs_queue);
             self.iso += 1;
             let (w, h, margin) = match &it.anon {
                 Some(run) => {
@@ -872,6 +874,7 @@ impl<'a> Ctx<'a> {
             self.flush_abs_queue();
             self.flush_isolated();
             self.iso -= 1;
+            self.abs_queue.extend(outer_abs_queue);
             let frags = std::mem::replace(&mut self.out, saved);
             laid.push(Laid { frags, w, h, margin });
         }
