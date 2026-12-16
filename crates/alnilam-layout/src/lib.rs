@@ -242,6 +242,12 @@ impl Fragment {
                 border[3] *= sx.abs();
             }
             Fragment::Image { rect, .. } | Fragment::ClipStart { rect } => sr(rect),
+            Fragment::LayerStart { transform: Some(t), .. } if sx != 0.0 && sy != 0.0 => {
+                // a rotated/skewed descendant of a scaled box: its geometry is scaled already, so
+                // its local matrix becomes S·L·S⁻¹ and its translation S·t (= S·(T·L) on the content)
+                let [a, b, c, d, e, f] = *t;
+                *t = [a, b * sy / sx, c * sx / sy, d, e * sx, f * sy];
+            }
             Fragment::Text { x, y, font_size, width, .. } => {
                 *x = ox + (*x - ox) * sx;
                 *y = oy + (*y - oy) * sy;
@@ -449,6 +455,77 @@ fn apply_sticky(frags: &mut Vec<Fragment>, doc: &Document, styles: &StyleMap, vp
     frags.retain(|f| !matches!(f, Fragment::StickyStart { .. } | Fragment::StickyEnd));
 }
 
+/// `p ↦ outer(inner(p))` for affine matrices `[a, b, c, d, e, f]`.
+fn compose(o: [f32; 6], i: [f32; 6]) -> [f32; 6] {
+    [
+        o[0] * i[0] + o[2] * i[1],
+        o[1] * i[0] + o[3] * i[1],
+        o[0] * i[2] + o[2] * i[3],
+        o[1] * i[2] + o[3] * i[3],
+        o[0] * i[4] + o[2] * i[5] + o[4],
+        o[1] * i[4] + o[3] * i[5] + o[5],
+    ]
+}
+
+/// Compose a transform group nested directly in another (a rotated box inside a rotated,
+/// skewed or otherwise matrix-transformed ancestor) into one matrix: the outer group is split
+/// around the inner one, which is drawn with `outer · inner` in paint order. The content is then
+/// resampled once instead of once per level. A group behind an open clip or opacity group inside
+/// the outer one stays nested (still correct, just resampled twice).
+fn compose_nested_transforms(frags: Vec<Fragment>) -> Vec<Fragment> {
+    if frags.iter().filter(|f| matches!(f, Fragment::TransformStart { .. })).nth(1).is_none() {
+        return frags;
+    }
+    enum Open {
+        /// effective matrix, source rect, and the group to reopen when this one ends
+        Transform([f32; 6], Rect, Option<([f32; 6], Rect)>),
+        Other,
+    }
+    fn end(out: &mut Vec<Fragment>) {
+        // an empty segment of a split group is dropped
+        if matches!(out.last(), Some(Fragment::TransformStart { .. })) {
+            out.pop();
+        } else {
+            out.push(Fragment::TransformEnd);
+        }
+    }
+    let mut out = Vec::with_capacity(frags.len() + 8);
+    let mut stack: Vec<Open> = Vec::new();
+    for f in frags {
+        match f {
+            Fragment::TransformStart { m, src } => {
+                if let Some(&Open::Transform(om, osrc, _)) = stack.last() {
+                    end(&mut out);
+                    let cm = compose(om, m);
+                    out.push(Fragment::TransformStart { m: cm, src });
+                    stack.push(Open::Transform(cm, src, Some((om, osrc))));
+                } else {
+                    out.push(Fragment::TransformStart { m, src });
+                    stack.push(Open::Transform(m, src, None));
+                }
+            }
+            Fragment::TransformEnd => {
+                end(&mut out);
+                if let Some(Open::Transform(_, _, Some((om, osrc)))) = stack.pop() {
+                    out.push(Fragment::TransformStart { m: om, src: osrc });
+                }
+            }
+            Fragment::ClipStart { .. } | Fragment::OpacityStart { .. } => {
+                stack.push(Open::Other);
+                out.push(f);
+            }
+            Fragment::ClipEnd | Fragment::OpacityEnd => {
+                if matches!(stack.last(), Some(Open::Other)) {
+                    stack.pop();
+                }
+                out.push(f);
+            }
+            f => out.push(f),
+        }
+    }
+    out
+}
+
 /// Wrap a stacked layer (its own box first) in a transform group: the local matrix `t`, relative
 /// to the centre of that box, becomes an absolute page-space matrix.
 fn wrap_transform(inner: &mut Vec<Fragment>, t: [f32; 6]) {
@@ -646,7 +723,7 @@ pub fn layout_in_viewport(doc: &Document, styles: &StyleMap, vp: &Viewport, fm: 
     }
     apply_sticky(&mut out, doc, styles, vp);
     LayoutResult {
-        fragments: stack_layers(out),
+        fragments: compose_nested_transforms(stack_layers(out)),
         content_height: flow.max(cx.max_bottom),
     }
 }
@@ -3623,6 +3700,72 @@ mod tests {
         // the spacer row's own height is honoured
         assert!((rows[2].h - 5.0).abs() < 0.01, "spacer {}", rows[2].h);
         assert!(rows[2].y >= rows[1].y + rows[1].h - 0.01);
+    }
+
+    fn groups(r: &LayoutResult) -> Vec<([f32; 6], usize)> {
+        // (matrix, nesting depth) of every transform group
+        let mut depth = 0;
+        let mut v = Vec::new();
+        for f in &r.fragments {
+            match f {
+                Fragment::TransformStart { m, .. } => {
+                    v.push((*m, depth));
+                    depth += 1;
+                }
+                Fragment::TransformEnd => depth -= 1,
+                _ => {}
+            }
+        }
+        v
+    }
+
+    fn maps(m: [f32; 6], from: (f32, f32), to: (f32, f32)) -> bool {
+        let p = (m[0] * from.0 + m[2] * from.1 + m[4], m[1] * from.0 + m[3] * from.1 + m[5]);
+        (p.0 - to.0).abs() < 1e-3 && (p.1 - to.1).abs() < 1e-3
+    }
+
+    #[test]
+    fn ancestor_transforms_compose_into_rotated_descendant() {
+        // rotated inside rotated: one composed matrix, no nested group
+        let html = "<body style='margin:0'><div style='width:200px;height:100px;transform:rotate(90deg)'>\
+            <div style='width:40px;height:40px;transform:rotate(90deg)'></div><p style='margin:0'>after</p></div>";
+        let g = groups(&run(html, 800.0));
+        assert!(g.iter().all(|x| x.1 == 0), "nested group left: {g:?}");
+        // the composed matrix is a 180° turn (cos = -1) keeping the inner centre where the outer puts it
+        let inner = g.iter().map(|x| x.0).find(|m| m[0] < -0.5 && maps(*m, (20.0, 20.0), (130.0, -30.0)));
+        let Some(inner) = inner else { panic!("no composed inner matrix: {g:?}") };
+        // 180° in total: the inner box's corner (0,0) lands at (150,-10)
+        assert!(maps(inner, (0.0, 0.0), (150.0, -10.0)), "{inner:?}");
+        // the outer group is split around it (content before and after keeps paint order)
+        assert!(
+            g.iter()
+                .filter(|x| maps(x.0, (100.0, 50.0), (100.0, 50.0)) && maps(x.0, (0.0, 0.0), (150.0, -50.0)))
+                .count()
+                >= 1
+        );
+
+        // rotated inside a non-uniformly scaled ancestor: S·T·R about the right origins
+        let html = "<body style='margin:0'><div style='width:200px;height:100px;transform:scale(2,1)'>\
+            <div style='width:40px;height:20px;transform:translateX(10px) rotate(90deg)'></div></div>";
+        let g = groups(&run(html, 800.0));
+        assert_eq!(g.len(), 1, "{g:?}");
+        // scaled geometry: corner (-100,0) and centre (-60,10) of the child
+        assert!(maps(g[0].0, (-100.0, 0.0), (-20.0, -10.0)), "{:?}", g[0].0);
+        assert!(maps(g[0].0, (-60.0, 10.0), (-40.0, 10.0)), "{:?}", g[0].0);
+
+        // a rotated child of a pinned sticky box turns about its pinned centre
+        let html = "<body style='margin:0'><div style='height:1000px;width:300px'>\
+            <div style='position:sticky;top:0;height:100px;width:300px'>\
+            <div style='width:40px;height:40px;transform:rotate(90deg)'></div></div></div>";
+        let vp = Viewport {
+            width: 800.0,
+            height: 400.0,
+            scroll_y: 50.0,
+        };
+        let g = groups(&run_vp(html, vp));
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(maps(g[0].0, (20.0, 70.0), (20.0, 70.0)), "{:?}", g[0].0);
+        assert!(maps(g[0].0, (0.0, 50.0), (40.0, 50.0)), "{:?}", g[0].0);
     }
 
     #[test]

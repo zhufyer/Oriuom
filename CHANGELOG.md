@@ -18,6 +18,12 @@ may contain breaking changes.
   headings and table cells maps to it. Hacker News' 85%-wide main table is now centred
   (`screenshots/v0.6.0/hn-center.png`).
 
+- **Ancestor transforms compose into a rotated/skewed descendant**: a matrix-transformed box
+  inside another is drawn with the combined `outer · inner` matrix (the outer group is split
+  around it in paint order), so content is resampled once instead of once per level; a rotated
+  box inside a `scale()`d ancestor now gets `S·L·S⁻¹` and a scaled translation (non-uniform scales
+  were wrong before), and sticky/relative/translate offsets of ancestors move its origin.
+
 ### Fixed
 - **Hacker News story rows no longer carry extra vertical space** (story pitch ~66 px → ~35 px,
   close to Chrome): a block inside inline content (HN's vote arrow `<div>` inside `<a>`) now sits
