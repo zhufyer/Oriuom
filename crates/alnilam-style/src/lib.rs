@@ -866,9 +866,19 @@ impl StyleEngine {
                     // cascade order: normal (by weight/order), normal inline, important, important inline
                     let n_normal = matched.iter().take_while(|m| !m.0).count();
                     let decl = |m: &(bool, u32, u32, u32)| &ix.rules[m.2 as usize].0.declarations[m.3 as usize];
-                    let ordered = matched[..n_normal]
+                    // presentational hints sit between UA rules and author rules
+                    let n_ua = matched[..n_normal].iter().take_while(|m| m.1 >> 24 == 0).count();
+                    let hint_css = presentational_hints(doc, id, e);
+                    let hints = if hint_css.is_empty() {
+                        Vec::new()
+                    } else {
+                        alnilam_css::parse_declarations(&hint_css)
+                    };
+                    let ordered = matched[..n_ua]
                         .iter()
                         .map(decl)
+                        .chain(hints.iter())
+                        .chain(matched[n_ua..n_normal].iter().map(decl))
                         .chain(inline.iter().filter(|d| !d.important))
                         .chain(matched[n_normal..].iter().map(decl))
                         .chain(inline.iter().filter(|d| d.important));
@@ -925,6 +935,133 @@ impl StyleEngine {
         }
         StyleMap { styles, slot }
     }
+}
+
+/// HTML presentational attributes (`bgcolor`, `width`, `align`, `cellpadding`, …) as CSS text.
+/// They cascade with zero specificity after the UA sheet and before every author rule
+/// (HTML §15.3 "presentational hints").
+fn presentational_hints(doc: &Document, id: NodeId, e: &ElementData) -> String {
+    use std::fmt::Write as _;
+    fn length(v: &str) -> Option<String> {
+        let v = v.trim();
+        let digits = v.trim_end_matches('%').trim_end_matches("px");
+        let n: f32 = digits.trim().parse().ok()?;
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
+        Some(if v.ends_with('%') { format!("{n}%") } else { format!("{n}px") })
+    }
+    fn table_of(doc: &Document, id: NodeId) -> Option<&ElementData> {
+        let mut cur = doc.get(id).parent;
+        while let Some(p) = cur {
+            if let Some(el) = doc.element(p) {
+                if el.name == "table" {
+                    return Some(el);
+                }
+            }
+            cur = doc.get(p).parent;
+        }
+        None
+    }
+    let mut css = String::new();
+    let name = e.name.as_str();
+    let cell = matches!(name, "td" | "th");
+    if matches!(name, "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot") {
+        if let Some(c) = e.attr("bgcolor") {
+            let c = c.trim();
+            if !c.is_empty() && !c.contains([';', '{', '}']) {
+                let _ = write!(css, "background-color:{c};");
+            }
+        }
+    }
+    if name == "font" {
+        if let Some(c) = e.attr("color") {
+            let c = c.trim();
+            if !c.is_empty() && !c.contains([';', '{', '}']) {
+                let _ = write!(css, "color:{c};");
+            }
+        }
+    }
+    if matches!(name, "table" | "td" | "th" | "col" | "hr") {
+        if let Some(w) = e.attr("width").and_then(length) {
+            let _ = write!(css, "width:{w};");
+        }
+    }
+    if matches!(name, "table" | "tr" | "td" | "th") {
+        if let Some(h) = e.attr("height").and_then(length) {
+            let _ = write!(css, "height:{h};");
+        }
+    }
+    if let Some(a) = e.attr("align") {
+        let a = a.trim().to_ascii_lowercase();
+        if name == "table" || name == "hr" {
+            match a.as_str() {
+                "center" | "middle" => css.push_str("margin-left:auto;margin-right:auto;"),
+                "left" if name == "table" => css.push_str("float:left;"),
+                "right" if name == "table" => css.push_str("float:right;"),
+                _ => {}
+            }
+        } else if matches!(
+            name,
+            "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        ) {
+            let v = match a.as_str() {
+                "center" | "middle" => "center",
+                "left" => "left",
+                "right" => "right",
+                "justify" => "justify",
+                _ => "",
+            };
+            if !v.is_empty() {
+                let _ = write!(css, "text-align:{v};");
+            }
+        }
+    }
+    if cell || matches!(name, "tr" | "thead" | "tbody" | "tfoot") {
+        // a row's valign reaches its cells (vertical-align does not inherit)
+        let va = e.attr("valign").or_else(|| {
+            if cell {
+                doc.get(id).parent.and_then(|p| doc.element(p)).and_then(|r| r.attr("valign"))
+            } else {
+                None
+            }
+        });
+        if let Some(v) = va {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                let _ = write!(css, "vertical-align:{v};");
+            }
+        }
+    }
+    if name == "table" {
+        if doc.quirks {
+            // quirks-mode UA rule: tables do not inherit text-align (HTML §15.3.1)
+            css.push_str("text-align:start;");
+        }
+        if let Some(s) = e.attr("cellspacing").and_then(length) {
+            if !s.ends_with('%') {
+                let _ = write!(css, "border-spacing:{s};");
+            }
+        }
+        if let Some(b) = e.attr("border").map(|b| length(b).unwrap_or_else(|| "1px".into())) {
+            if !b.ends_with('%') && b != "0px" {
+                let _ = write!(css, "border:{b} solid gray;");
+            }
+        }
+    }
+    if cell {
+        if let Some(t) = table_of(doc, id) {
+            if let Some(p) = t.attr("cellpadding").and_then(length) {
+                if !p.ends_with('%') {
+                    let _ = write!(css, "padding:{p};");
+                }
+            }
+            if t.attr("border").is_some_and(|b| length(b).is_none_or(|l| l != "0px")) {
+                css.push_str("border:1px solid gray;");
+            }
+        }
+    }
+    css
 }
 
 /// Put each rendered generated element's `content` text into its text child.
@@ -1928,6 +2065,34 @@ mod tests {
         let s = m.get(d.find("p").unwrap()).unwrap();
         assert_eq!(s.color, Color::rgb(255, 0, 0));
         assert!(s.margin[1].is_nan());
+    }
+
+    #[test]
+    fn presentational_hints_between_ua_and_author() {
+        let html = "<style>.c{background-color:blue}</style>\
+            <table width=85% cellpadding=3 cellspacing=0 bgcolor='#ff6600' align=center>\
+            <tr valign=top><td width=18 align=right>a</td><td class=c bgcolor=red height=10>b</td></tr></table>";
+        let (d, m) = styled(html);
+        let t = m.get(d.find("table").unwrap()).unwrap();
+        assert_eq!(t.background, Color::rgb(255, 102, 0));
+        assert_eq!(t.border_spacing, 0.0);
+        assert_eq!(t.width.map(|w| w.resolve(1000.0)), Some(850.0));
+        assert!(t.margin[1].is_nan() && t.margin[3].is_nan(), "align=center centres the table");
+        let a = m.get(d.find("td").unwrap()).unwrap();
+        assert_eq!(a.width.map(|w| w.resolve(1000.0)), Some(18.0));
+        assert_eq!(a.padding, [3.0; 4], "cellpadding beats the UA cell padding");
+        assert_eq!(a.text_align, TextAlign::Right);
+        assert_eq!(a.vertical_align, VerticalAlign::Top, "row valign reaches the cell");
+        let td = d.find("td").unwrap();
+        let tr = d.get(td).parent.unwrap();
+        let b = m.get(d.get(tr).children[1]).unwrap();
+        assert_eq!(b.background, Color::rgb(0, 0, 255), "author CSS beats bgcolor");
+        assert_eq!(b.height.and_then(|h| h.px()), Some(10.0));
+        // quirks mode (no doctype): tables do not inherit text-align from <center>
+        let (d, m) = styled("<center><table><tr><td>x</td></tr></table></center>");
+        assert_eq!(m.get(d.find("td").unwrap()).unwrap().text_align, TextAlign::Start);
+        let (d, m) = styled("<!DOCTYPE html><center><table><tr><td>x</td></tr></table></center>");
+        assert_ne!(m.get(d.find("td").unwrap()).unwrap().text_align, TextAlign::Start);
     }
 
     #[test]

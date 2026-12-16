@@ -36,6 +36,12 @@ this entry grows with each checkpoint.
   reports when the first subresource was requested, when the HTML finished and how many
   subresources still had to be fetched after the parse (`LoadStats::late_fetches`).
 
+- **HTML presentational attributes** as zero-specificity hints between the UA sheet and author
+  CSS: `bgcolor`, `width`, `height`, `align` (tables, cells, rows, blocks), `valign` (a row's
+  value reaches its cells), `cellpadding`, `cellspacing`, `border`, `<font color>`. In quirks mode
+  tables no longer inherit `text-align`. Hacker News now shows its orange header bar and a
+  left-aligned story list.
+
 - **`position: sticky`**, for real: the box is offset to stay inside the sticky view rectangle
   (the nearest scroll container's padding box, or the viewport at the render's scroll offset)
   inset by `top`/`right`/`bottom`/`left`, and never leaves its containing block. Its subtree
