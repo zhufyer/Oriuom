@@ -227,6 +227,30 @@ pub enum Position {
     Sticky,
 }
 
+/// A 2-D `transform`, reduced to what the painter can draw: translation and axis-aligned scale.
+/// Functions it cannot draw (rotate, skew, 3-D) still make the element a stacking context and a
+/// containing block; they are recorded in `unsupported`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform {
+    /// Translation; percentages refer to the element's own border box.
+    pub tx: Dim,
+    pub ty: Dim,
+    pub sx: f32,
+    pub sy: f32,
+    /// rotate / skew / perspective / 3-D functions were present (not painted).
+    pub unsupported: bool,
+}
+
+impl Transform {
+    pub const IDENTITY: Transform = Transform {
+        tx: Dim::Px(0.0),
+        ty: Dim::Px(0.0),
+        sx: 1.0,
+        sy: 1.0,
+        unsupported: false,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Float {
     None,
@@ -319,6 +343,10 @@ pub struct ComputedStyle {
     pub visible: bool,
     /// `opacity: 0` on this element or an ancestor.
     pub transparent: bool,
+    /// `opacity` of this element (not inherited; the painter composites the whole subtree).
+    pub opacity: f32,
+    /// `transform` (`None` = none).
+    pub transform: Option<Transform>,
     pub overflow_hidden: bool,
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
@@ -392,6 +420,8 @@ impl ComputedStyle {
             float: Float::None,
             visible: true,
             transparent: false,
+            opacity: 1.0,
+            transform: None,
             overflow_hidden: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
@@ -466,6 +496,15 @@ impl ComputedStyle {
     #[inline]
     pub fn paints(&self) -> bool {
         self.visible && !self.transparent
+    }
+    /// Does this element establish a stacking context (CSS 2.1 Appendix E, CSS Positioned Layout 3)?
+    /// Positioned with an integer `z-index`; `fixed` and `sticky` always; `opacity < 1`; any `transform`.
+    #[inline]
+    pub fn stacking_context(&self) -> bool {
+        (self.position != Position::Static && self.z_index.is_some())
+            || matches!(self.position, Position::Fixed | Position::Sticky)
+            || self.opacity < 1.0
+            || self.transform.is_some()
     }
 }
 
@@ -929,6 +968,8 @@ fn finalize(s: &mut ComputedStyle, parent: &ComputedStyle, e: &ElementData) {
         s.position = Position::Static;
         s.float = Float::None;
         s.overflow_hidden = false;
+        s.opacity = 1.0;
+        s.transform = None;
     }
     if s.out_of_flow() || s.float != Float::None {
         // blockification (CSS 2.1 §9.7)
@@ -949,6 +990,109 @@ fn finalize(s: &mut ComputedStyle, parent: &ComputedStyle, e: &ElementData) {
         };
     }
     let _ = e;
+}
+
+/// `transform` functions → [`Transform`]. Translations and scales compose (left to right, the
+/// way CSS applies them to points right to left); rotate/skew/3-D functions are flagged.
+/// Returns `None` for an unparseable value (the declaration is ignored).
+fn parse_transform(values: &[Value], fs: f32, env: &Env) -> Option<Transform> {
+    let mut t = Transform::IDENTITY;
+    let mut any = false;
+    for v in values {
+        let Value::Func(f) = v else { return None };
+        let open = f.find('(')?;
+        let name = f[..open].trim().to_ascii_lowercase();
+        let inner = f.get(open + 1..f.len().saturating_sub(1))?;
+        let args: Vec<Value> = alnilam_css::split_top_level(inner, b',')
+            .iter()
+            .flat_map(|a| a.split_whitespace())
+            .filter_map(alnilam_css::parse_value)
+            .collect();
+        let length = |i: usize| -> Option<Dim> {
+            match args.get(i) {
+                None => Some(Dim::Px(0.0)),
+                Some(a) => dim(a, fs, env),
+            }
+        };
+        let number = |i: usize| -> Option<f32> {
+            match args.get(i)? {
+                Value::Number(n) => Some(*n),
+                Value::Length(n, Unit::Percent) => Some(n / 100.0),
+                _ => None,
+            }
+        };
+        // a translation after a scale is itself scaled
+        let add = |t: &mut Transform, x: Dim, y: Dim| {
+            let sc = |d: Dim, k: f32| match d {
+                Dim::Px(v) => Dim::Px(v * k),
+                Dim::Pct(p) => Dim::Pct(p * k),
+                Dim::Calc(v, p) => Dim::Calc(v * k, p * k),
+            };
+            let plus = |a: Dim, b: Dim| {
+                let (ap, aq) = dim_parts(a);
+                let (bp, bq) = dim_parts(b);
+                let (px, q) = (ap + bp, aq + bq);
+                if q == 0.0 {
+                    Dim::Px(px)
+                } else if px == 0.0 {
+                    Dim::Pct(q)
+                } else {
+                    Dim::Calc(px, q)
+                }
+            };
+            t.tx = plus(t.tx, sc(x, t.sx));
+            t.ty = plus(t.ty, sc(y, t.sy));
+        };
+        match name.as_str() {
+            "translate" => {
+                let x = length(0)?;
+                add(&mut t, x, length(1)?);
+            }
+            "translatex" => add(&mut t, length(0)?, Dim::Px(0.0)),
+            "translatey" => add(&mut t, Dim::Px(0.0), length(0)?),
+            "translate3d" => {
+                let x = length(0)?;
+                add(&mut t, x, length(1)?);
+            }
+            "scale" | "scale3d" => {
+                let x = number(0)?;
+                let y = if name == "scale" { number(1).unwrap_or(x) } else { number(1)? };
+                t.sx *= x;
+                t.sy *= y;
+            }
+            "scalex" => t.sx *= number(0)?,
+            "scaley" => t.sy *= number(0)?,
+            "matrix" => {
+                let m: Vec<f32> = (0..6).map(number).collect::<Option<Vec<f32>>>()?;
+                if m[1] != 0.0 || m[2] != 0.0 {
+                    t.unsupported = true;
+                }
+                add(&mut t, Dim::Px(m[4]), Dim::Px(m[5]));
+                t.sx *= m[0];
+                t.sy *= m[3];
+            }
+            "rotate" | "rotatex" | "rotatey" | "rotatez" | "rotate3d" | "skew" | "skewx" | "skewy" | "perspective" | "matrix3d" | "translatez" | "scalez" => {
+                // `rotate(0)` and friends are the identity
+                let zero = matches!(args.as_slice(), [Value::Number(n)] | [Value::Length(n, _)] if *n == 0.0)
+                    || matches!(args.first(), Some(Value::Func(a)) if a.trim() == "0deg");
+                if !zero {
+                    t.unsupported = true;
+                }
+            }
+            _ => return None,
+        }
+        any = true;
+    }
+    any.then_some(t)
+}
+
+/// `(px, percent)` parts of a [`Dim`].
+fn dim_parts(d: Dim) -> (f32, f32) {
+    match d {
+        Dim::Px(v) => (v, 0.0),
+        Dim::Pct(p) => (0.0, p),
+        Dim::Calc(v, p) => (v, p),
+    }
 }
 
 /// Evaluation context for lengths.
@@ -1331,6 +1475,8 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             "float" => s.float = Float::None,
             "position" => s.position = Position::Static,
             "z-index" => s.z_index = None,
+            "opacity" => s.opacity = 1.0,
+            "transform" => s.transform = None,
             _ => {}
         }
         return;
@@ -1548,11 +1694,25 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             }
         }
         "opacity" => {
-            if let Value::Number(n) = v {
-                if *n < 0.05 {
+            let o = match v {
+                Value::Number(n) => Some(*n),
+                Value::Length(n, Unit::Percent) => Some(n / 100.0),
+                _ => None,
+            };
+            if let Some(o) = o.filter(|o| o.is_finite()) {
+                let o = o.clamp(0.0, 1.0);
+                s.opacity = o;
+                if o < 0.05 {
                     s.transparent = true;
                 }
             }
+        }
+        "transform" => {
+            s.transform = if kw == "none" {
+                None
+            } else {
+                parse_transform(&d.value, fs, env).or(s.transform)
+            };
         }
         "overflow-x" | "overflow-y" => {
             if matches!(kw, "hidden" | "clip" | "auto" | "scroll") {
@@ -1721,6 +1881,45 @@ mod tests {
         assert_eq!(s.display, Display::Block);
         let text = d.get(p).children[0];
         assert_eq!(m.get(text).unwrap().color, Color::rgb(0, 0, 255));
+    }
+
+    #[test]
+    fn opacity_transform_and_stacking_context() {
+        let (d, m) = styled(
+            "<div id=a style='opacity:40%'><p id=b>x</p></div>\
+             <div id=c style='transform: translateX(-50%) scale(1.5) translate(4px, 2em)'></div>\
+             <div id=e style='transform: rotate(45deg)'></div><div id=f style='transform: none'></div>\
+             <div id=g style='position:relative'></div><div id=h style='position:absolute;z-index:0'></div>\
+             <div id=i style='position:sticky'></div><div id=j style='transform: bogus(1)'></div>",
+        );
+        let st = |id: &str| {
+            let n = (0..d.nodes.len() as u32)
+                .map(NodeId)
+                .find(|&n| d.element(n).and_then(|e| e.id()) == Some(id))
+                .unwrap_or_else(|| panic!("#{id}"));
+            m.get(n).cloned().unwrap_or_else(|| panic!("style #{id}"))
+        };
+        assert!((st("a").opacity - 0.4).abs() < 1e-6);
+        assert_eq!(st("b").opacity, 1.0, "opacity is not inherited");
+        let t = st("c").transform.unwrap_or_else(|| panic!("transform"));
+        // the later translate is scaled by the earlier scale
+        assert_eq!((t.tx, t.ty, t.sx, t.sy), (Dim::Calc(6.0, -50.0), Dim::Px(48.0), 1.5, 1.5));
+        assert!(!t.unsupported);
+        assert!(st("e").transform.is_some_and(|t| t.unsupported));
+        assert!(st("f").transform.is_none());
+        assert!(st("j").transform.is_none(), "invalid value ignored");
+        for (id, ctx) in [
+            ("a", true),
+            ("b", false),
+            ("c", true),
+            ("e", true),
+            ("f", false),
+            ("g", false),
+            ("h", true),
+            ("i", true),
+        ] {
+            assert_eq!(st(id).stacking_context(), ctx, "#{id}");
+        }
     }
 
     #[test]

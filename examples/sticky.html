@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sticky, stacking and transforms — Oriuom demo</title>
+<style>
+  body { margin: 0; font-family: sans-serif; background: #f4f6fb; color: #1b1b2b; }
+  header { position: sticky; top: 0; z-index: 10; background: #0b1026; color: white; padding: 14px 24px; }
+  header b { color: #7ee2a8; }
+  .layout { display: grid; grid-template-columns: 220px 1fr; gap: 24px; padding: 24px; }
+  nav { position: sticky; top: 70px; align-self: start; background: white; border: 1px solid #d6dbea; padding: 12px 16px; }
+  nav p { margin: 6px 0; }
+  section { background: white; border: 1px solid #d6dbea; padding: 16px 20px; margin-bottom: 24px; }
+  h2 { margin: 0 0 8px; font-size: 20px; }
+  .filler { height: 260px; background: #e8ecf7; }
+  .stage { position: relative; height: 150px; background: #e8ecf7; }
+  .card { position: absolute; width: 140px; height: 90px; color: white; padding: 8px; }
+  .a { left: 20px; top: 20px; background: #d62828; z-index: 3; }
+  .b { left: 90px; top: 45px; background: #1d3557; z-index: 2; }
+  .group { opacity: 0.5; }
+  .group .a { z-index: 30; }
+  .badge { display: inline-block; background: #f4a261; padding: 6px 10px; margin: 18px 30px; }
+  .big { transform: scale(1.5); }
+  .moved { transform: translate(40px, 10px); }
+  .center { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: #2a9d8f; color: white; padding: 8px 12px; }
+  footer { position: fixed; bottom: 0; left: 0; right: 0; background: rgba(11, 16, 38, 0.85); color: white; padding: 8px 24px; }
+</style>
+</head>
+<body>
+<header><b>Oriuom</b> · sticky header (top: 0)</header>
+<div class="layout">
+  <nav>
+    <p><b>Sticky sidebar</b></p>
+    <p>top: 70px</p>
+    <p>Stays in view</p>
+    <p>until its grid row ends</p>
+  </nav>
+  <main>
+    <section>
+      <h2>z-index</h2>
+      <div class="stage">
+        <div class="card a">red z-index 3</div>
+        <div class="card b">blue z-index 2</div>
+      </div>
+    </section>
+    <section>
+      <h2>opacity: 0.5 makes a stacking context</h2>
+      <div class="stage">
+        <div class="group"><div class="card a">red z-index 30, inside a 50% group</div></div>
+        <div class="card b">blue z-index 2 (outside) paints on top</div>
+      </div>
+    </section>
+    <section>
+      <h2>transform</h2>
+      <div class="stage">
+        <span class="badge">normal</span><span class="badge big">scale(1.5)</span><span class="badge moved">translate(40px, 10px)</span>
+        <div class="center">translate(-50%, -50%) centred</div>
+      </div>
+    </section>
+    <section><h2>More content</h2><div class="filler"></div></section>
+    <section><h2>Even more content</h2><div class="filler"></div></section>
+    <section><h2>The end</h2><div class="filler"></div></section>
+  </main>
+</div>
+<footer>position: fixed; bottom: 0 — placed against the viewport at the scroll offset</footer>
+</body>
+</html>

@@ -36,7 +36,31 @@ this entry grows with each checkpoint.
   reports when the first subresource was requested, when the HTML finished and how many
   subresources still had to be fetched after the parse (`LoadStats::late_fetches`).
 
+- **`position: sticky`**, for real: the box is offset to stay inside the sticky view rectangle
+  (the nearest scroll container's padding box, or the viewport at the render's scroll offset)
+  inset by `top`/`right`/`bottom`/`left`, and never leaves its containing block. Its subtree
+  moves with it.
+- **Stacking contexts** for `opacity < 1`, `transform`, `position: fixed | sticky` and positioned
+  boxes with an integer `z-index`, with CSS 2.1 Appendix E paint order inside each context.
+  Positioned `z-index: auto` boxes are no longer treated as contexts: their descendants'
+  `z-index` takes part in the enclosing context. Absolutely positioned boxes whose containing
+  block lies outside an `opacity`/`transform` ancestor still paint inside that ancestor's context.
+- **Group opacity**: `opacity` between 0 and 1 composites the whole subtree once
+  (`DisplayItem::PushOpacity` / `PopOpacity`), so overlapping children do not show through each other.
+- **`transform`**: `translate*`, `scale*` and axis-aligned `matrix()` are drawn (origin at the
+  centre of the border box, percentages of the element's own size, functions composed in order);
+  `rotate`/`skew`/3-D functions are parsed and still create a stacking context and containing
+  block, but are not drawn yet. Transformed elements contain absolutely positioned and fixed descendants.
+- `position: fixed` boxes are placed against the viewport (`Engine::viewport_height`) at
+  `Engine::scroll_y`, so `bottom: 0` bars sit at the bottom of the screen instead of the page.
+- `oriuom-shell --scroll-y N` renders only the viewport, scrolled down by N pixels;
+  `alnilam_layout::layout_in_viewport` / `Viewport`, `Engine::raster_viewport`.
+- `examples/sticky.html`: sticky header and sidebar, z-index, opacity groups, transforms, fixed footer.
+
 ### Fixed
+- Absolutely positioned boxes with a shrink-to-fit width (e.g. `left: 50%; transform:
+  translate(-50%, -50%)` centring) were as narrow as their padding: their own text was skipped
+  as "out of flow" because text nodes share their parent's style.
 - The preload scanner (and the streaming parser) now request the same `srcset` candidate the
   image pass loads; before, pages with `srcset` images fetched each of them twice
   (English Wikipedia: subresource time 2.4 s → 1.7 s).

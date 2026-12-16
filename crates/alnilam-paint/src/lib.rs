@@ -52,6 +52,14 @@ pub enum DisplayItem {
         rect: Rect,
         image: Arc<Image>,
     },
+    /// Following items up to the matching `PopOpacity` form one group composited with `alpha`
+    /// (CSS `opacity`). `y0..y1` bounds the group's items (rows outside are untouched).
+    PushOpacity {
+        alpha: f32,
+        y0: f32,
+        y1: f32,
+    },
+    PopOpacity,
 }
 
 impl DisplayItem {
@@ -59,7 +67,62 @@ impl DisplayItem {
         match self {
             DisplayItem::Solid { rect, .. } | DisplayItem::Border { rect, .. } | DisplayItem::Image { rect, .. } => (rect.y, rect.y + rect.h),
             DisplayItem::Text { y, size, .. } => (*y - size * 0.3, *y + size * 1.4),
-            DisplayItem::PushClip(_) | DisplayItem::PopClip => (f32::NEG_INFINITY, f32::INFINITY),
+            DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::PushOpacity { .. } | DisplayItem::PopOpacity => (f32::NEG_INFINITY, f32::INFINITY),
+        }
+    }
+
+    /// The same item moved by `(dx, dy)`.
+    pub fn translated(&self, dx: f32, dy: f32) -> DisplayItem {
+        let mv = |r: &Rect| Rect {
+            x: r.x + dx,
+            y: r.y + dy,
+            ..*r
+        };
+        let mut d = self.clone();
+        match &mut d {
+            DisplayItem::Solid { rect, .. } | DisplayItem::Border { rect, .. } | DisplayItem::Image { rect, .. } | DisplayItem::PushClip(rect) => {
+                *rect = mv(rect)
+            }
+            DisplayItem::Text { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+            DisplayItem::PushOpacity { y0, y1, .. } => {
+                *y0 += dy;
+                *y1 += dy;
+            }
+            DisplayItem::PopClip | DisplayItem::PopOpacity => {}
+        }
+        d
+    }
+}
+
+/// Fill in the vertical extent of every opacity group from the items inside it.
+fn bound_opacity_groups(dl: &mut [DisplayItem]) {
+    let mut stack: Vec<(usize, f32, f32)> = Vec::new();
+    for i in 0..dl.len() {
+        match &dl[i] {
+            DisplayItem::PushOpacity { .. } => stack.push((i, f32::INFINITY, f32::NEG_INFINITY)),
+            DisplayItem::PopOpacity => {
+                if let Some((at, lo, hi)) = stack.pop() {
+                    if let DisplayItem::PushOpacity { y0, y1, .. } = &mut dl[at] {
+                        *y0 = lo;
+                        *y1 = hi;
+                    }
+                    if let Some(parent) = stack.last_mut() {
+                        parent.1 = parent.1.min(lo);
+                        parent.2 = parent.2.max(hi);
+                    }
+                }
+            }
+            DisplayItem::PushClip(_) | DisplayItem::PopClip => {}
+            item => {
+                let (top, bot) = item.bounds();
+                if let Some(g) = stack.last_mut() {
+                    g.1 = g.1.min(top);
+                    g.2 = g.2.max(bot);
+                }
+            }
         }
     }
 }
@@ -95,7 +158,18 @@ pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> 
             }
             Fragment::ClipStart { rect } => dl.push(DisplayItem::PushClip(*rect)),
             Fragment::ClipEnd => dl.push(DisplayItem::PopClip),
-            Fragment::LayerStart { .. } | Fragment::LayerEnd => {}
+            Fragment::OpacityStart { alpha } => dl.push(DisplayItem::PushOpacity {
+                alpha: *alpha,
+                y0: 0.0,
+                y1: 0.0,
+            }),
+            Fragment::OpacityEnd => dl.push(DisplayItem::PopOpacity),
+            Fragment::LayerStart { .. }
+            | Fragment::LayerEnd
+            | Fragment::StickyStart { .. }
+            | Fragment::StickyEnd
+            | Fragment::ReparentStart { .. }
+            | Fragment::ReparentEnd => {}
             Fragment::Text {
                 x,
                 y,
@@ -136,6 +210,9 @@ pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> 
             }
         }
     }
+    if dl.iter().any(|d| matches!(d, DisplayItem::PushOpacity { .. })) {
+        bound_opacity_groups(&mut dl);
+    }
     dl
 }
 
@@ -171,6 +248,7 @@ impl Canvas {
                         y0,
                         y1: y0 + rows,
                         clip: Vec::new(),
+                        groups: Vec::new(),
                         glyphs: HashMap::new(),
                     };
                     for item in dl {
@@ -200,6 +278,8 @@ struct Band<'a> {
     y1: usize,
     /// Clip stack in device pixels: (x0, y0, x1, y1), each entry already intersected with its parent.
     clip: Vec<(i32, i32, i32, i32)>,
+    /// Open opacity groups: alpha, first band-local row, and the saved backdrop of their rows.
+    groups: Vec<(f32, usize, Vec<u8>)>,
     glyphs: HashMap<GlyphKey, (alnilam_text::fontdue::Metrics, Vec<u8>)>,
 }
 
@@ -318,6 +398,25 @@ impl Band<'_> {
             }
             DisplayItem::PopClip => {
                 self.clip.pop();
+            }
+            DisplayItem::PushOpacity { alpha, y0, y1 } => {
+                // the backdrop is opaque, so painting the group onto a copy of it and then mixing
+                // `alpha` of the result back in is exact group compositing
+                let rows = self.px.len() / (self.w * 4);
+                let r0 = (y0.floor() as i64 - self.y0 as i64).clamp(0, rows as i64) as usize;
+                let r1 = (y1.ceil() as i64 - self.y0 as i64 + 1).clamp(r0 as i64, rows as i64) as usize;
+                let saved = self.px[r0 * self.w * 4..r1 * self.w * 4].to_vec();
+                self.groups.push((alpha.clamp(0.0, 1.0), r0, saved));
+            }
+            DisplayItem::PopOpacity => {
+                if let Some((alpha, r0, saved)) = self.groups.pop() {
+                    let a = (alpha * 256.0).round() as i32;
+                    let start = r0 * self.w * 4;
+                    for (p, b) in self.px[start..start + saved.len()].iter_mut().zip(&saved) {
+                        let (fg, bg) = (*p as i32, *b as i32);
+                        *p = (bg + (((fg - bg) * a) >> 8)) as u8;
+                    }
+                }
             }
             DisplayItem::Text {
                 x,
@@ -509,6 +608,47 @@ mod tests {
     #[test]
     fn crc_known() {
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    #[test]
+    fn opacity_group_composites_once() {
+        // two overlapping opaque boxes in one 50% group: the overlap shows only the top box at 50%,
+        // not the bottom one bleeding through (that would be per-item alpha)
+        let rect = |x: f32, w: f32| Rect { x, y: 0.0, w, h: 40.0 };
+        let mut dl = vec![
+            DisplayItem::PushOpacity { alpha: 0.5, y0: 0.0, y1: 0.0 },
+            DisplayItem::Solid {
+                rect: rect(0.0, 20.0),
+                color: Color::rgb(255, 0, 0),
+            },
+            DisplayItem::Solid {
+                rect: rect(10.0, 20.0),
+                color: Color::rgb(0, 0, 255),
+            },
+            DisplayItem::PopOpacity,
+            DisplayItem::Solid {
+                rect: rect(35.0, 5.0),
+                color: Color::rgb(0, 0, 0),
+            },
+        ];
+        bound_opacity_groups(&mut dl);
+        assert!(matches!(dl[0], DisplayItem::PushOpacity { y0, y1, .. } if y0 == 0.0 && y1 == 40.0));
+        let mut c = Canvas::new(40, 200, Color::WHITE);
+        c.paint(&dl, None);
+        let px = |x: usize, y: usize| {
+            let i = (y * 40 + x) * 4;
+            [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2]]
+        };
+        for y in [0, 20, 39] {
+            assert_eq!(px(5, y), [255, 127, 127], "red at 50%");
+            assert_eq!(px(15, y), [127, 127, 255], "overlap: blue at 50% only");
+            assert_eq!(px(32, y), [255, 255, 255], "outside the group");
+            assert_eq!(px(37, y), [0, 0, 0], "after the group: opaque");
+        }
+        assert_eq!(px(5, 100), [255, 255, 255], "rows below the group untouched");
+        // a translated list (viewport render) moves the group bounds too
+        let moved: Vec<DisplayItem> = dl.iter().map(|d| d.translated(0.0, -10.0)).collect();
+        assert!(matches!(moved[0], DisplayItem::PushOpacity { y0, .. } if y0 == -10.0));
     }
 
     #[test]

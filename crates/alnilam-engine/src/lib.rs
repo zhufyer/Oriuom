@@ -115,6 +115,8 @@ pub struct Engine {
     pub load_resources: bool,
     /// Parse network documents while they download (see the module docs). On by default.
     pub streaming: bool,
+    /// Vertical scroll offset the page is laid out and rendered at (`position: fixed` / `sticky`).
+    pub scroll_y: f32,
 }
 
 /// Subresources found by the preload scanner.
@@ -404,6 +406,7 @@ impl Engine {
             client: Arc::new(Client::new()),
             load_resources: true,
             streaming: true,
+            scroll_y: 0.0,
         }
     }
 
@@ -755,7 +758,12 @@ impl Engine {
             Some(f) => f,
             None => &ApproxMetrics,
         };
-        let lr = alnilam_layout::layout_with_images(&dom, &styles, self.viewport_width, fm, &intrinsic);
+        let vp = alnilam_layout::Viewport {
+            width: self.viewport_width,
+            height: self.viewport_height,
+            scroll_y: self.scroll_y.max(0.0),
+        };
+        let lr = alnilam_layout::layout_in_viewport(&dom, &styles, &vp, fm, &intrinsic);
         t.layout = s.elapsed();
 
         let s = Instant::now();
@@ -850,6 +858,19 @@ impl Engine {
         let bg = canvas_background(page).unwrap_or(alnilam_css::Color::WHITE);
         let mut c = Canvas::new(self.viewport_width as usize, h, bg);
         c.paint(&page.display_list, self.fonts.as_ref());
+        page.timings.raster = s.elapsed();
+        c
+    }
+
+    /// Rasterize only what the viewport shows at [`Engine::scroll_y`] (like a screen, not a full-page capture).
+    pub fn raster_viewport(&self, page: &mut Page) -> Canvas {
+        let s = Instant::now();
+        let h = (self.viewport_height.ceil() as usize).clamp(1, MAX_CANVAS_HEIGHT);
+        let bg = canvas_background(page).unwrap_or(alnilam_css::Color::WHITE);
+        let mut c = Canvas::new(self.viewport_width as usize, h, bg);
+        let dy = -self.scroll_y.max(0.0);
+        let dl: Vec<DisplayItem> = page.display_list.iter().map(|d| d.translated(0.0, dy)).collect();
+        c.paint(&dl, self.fonts.as_ref());
         page.timings.raster = s.elapsed();
         c
     }
