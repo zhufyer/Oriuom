@@ -25,9 +25,21 @@ this entry grows with each checkpoint.
   - `grid-template` / `grid` shorthands (explicit and `auto-flow` forms)
 - **`display: contents`**: the element generates no box; flex and grid containers adopt its
   children as items (MDN's page layout relies on it).
-- Building blocks for streaming parsing: an incremental HTML tokenizer
-  (`alnilam_html::StreamTokenizer`), an incremental DOM builder (`alnilam_dom::StreamParser`)
-  and streamed, incrementally content-decoded HTTP bodies (`Client::get_streaming`).
+- **Streaming parse** (default for network pages): the HTML is charset-decoded and parsed
+  *while it downloads* through an incremental HTML tokenizer (`alnilam_html::StreamTokenizer`),
+  an incremental DOM builder (`alnilam_dom::StreamParser`) and streamed, incrementally
+  content-decoded HTTP bodies (`Client::get_streaming`). Every `<link rel=stylesheet>` and `<img>`
+  is queued to fetch workers the moment its tag is parsed, and stylesheets are parsed on the worker
+  as soon as they arrive. The encoding is decided from the BOM, the `Content-Type` charset or a
+  `<meta charset>` prescan of the first 1024 bytes (`alnilam_net::detect_html_encoding`).
+  `oriuom-shell --no-stream` restores the download-then-parse path for comparison; the shell
+  reports when the first subresource was requested, when the HTML finished and how many
+  subresources still had to be fetched after the parse (`LoadStats::late_fetches`).
+
+### Fixed
+- The preload scanner (and the streaming parser) now request the same `srcset` candidate the
+  image pass loads; before, pages with `srcset` images fetched each of them twice
+  (English Wikipedia: subresource time 2.4 s → 1.7 s).
 
 ### Changed
 - `justify-content` / `align-content` now keep `normal`/`stretch` distinct from `start`

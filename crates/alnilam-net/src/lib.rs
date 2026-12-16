@@ -21,6 +21,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use encoding_rs;
 pub use url::Url;
 
 /// Default `User-Agent`.
@@ -1084,7 +1085,15 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 /// Decode an HTML document: BOM → Content-Type charset → `<meta>` prescan → UTF-8.
 /// Returns the text and the encoding name used.
 pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> (String, &'static str) {
-    let enc = encoding_rs::Encoding::for_bom(bytes)
+    let enc = detect_html_encoding(bytes, content_type);
+    let (text, used, _) = enc.decode(bytes);
+    (text.into_owned(), used.name())
+}
+
+/// Encoding of an HTML document from (a prefix of) its bytes: BOM → Content-Type charset →
+/// `<meta charset>` prescan → UTF-8. Streaming decoders call this on the first 1024 bytes.
+pub fn detect_html_encoding(bytes: &[u8], content_type: Option<&str>) -> &'static encoding_rs::Encoding {
+    encoding_rs::Encoding::for_bom(bytes)
         .map(|(e, _)| e)
         .or_else(|| {
             content_type
@@ -1092,9 +1101,7 @@ pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> (String, &'stati
                 .and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes()))
         })
         .or_else(|| sniff_meta_charset(bytes))
-        .unwrap_or(encoding_rs::UTF_8);
-    let (text, used, _) = enc.decode(bytes);
-    (text.into_owned(), used.name())
+        .unwrap_or(encoding_rs::UTF_8)
 }
 
 /// Decode a stylesheet: BOM → Content-Type charset → `@charset "…";` → UTF-8.
@@ -1177,8 +1184,127 @@ mod tests {
                 v.extend_from_slice(body);
                 v
             }
+            "/big-gzip" | "/big-br" | "/big-deflate" => {
+                let body = big_body();
+                let (enc, wire) = match path {
+                    "/big-gzip" => ("gzip", gzip(&body)),
+                    "/big-deflate" => {
+                        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                        let _ = e.write_all(&body);
+                        ("deflate", e.finish().unwrap_or_default())
+                    }
+                    _ => {
+                        let mut out = Vec::new();
+                        // brotli test vector: stored (uncompressed) meta-blocks are valid brotli
+                        out.extend(brotli_stored(&body));
+                        ("br", out)
+                    }
+                };
+                // chunked, in 1000-byte chunks
+                let mut v = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
+                for c in wire.chunks(1000) {
+                    v.extend(format!("{:x}\r\n", c.len()).into_bytes());
+                    v.extend_from_slice(c);
+                    v.extend_from_slice(b"\r\n");
+                }
+                v.extend_from_slice(b"0\r\n\r\n");
+                v
+            }
             _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno".to_vec(),
         }
+    }
+
+    fn big_body() -> Vec<u8> {
+        (0..40_000u32).flat_map(|i| format!("<p>{i}</p>").into_bytes()).collect()
+    }
+
+    /// Minimal brotli encoder producing uncompressed meta-blocks (RFC 7932 §9.2), for tests.
+    fn brotli_stored(data: &[u8]) -> Vec<u8> {
+        struct Bits {
+            out: Vec<u8>,
+            acc: u64,
+            n: u32,
+        }
+        impl Bits {
+            fn put(&mut self, v: u64, bits: u32) {
+                self.acc |= v << self.n;
+                self.n += bits;
+                while self.n >= 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc >>= 8;
+                    self.n -= 8;
+                }
+            }
+            fn align(&mut self) {
+                if self.n > 0 {
+                    self.put(0, 8 - self.n);
+                }
+            }
+        }
+        let mut b = Bits { out: Vec::new(), acc: 0, n: 0 };
+        b.put(0, 1); // WBITS = 16
+        for chunk in data.chunks(65_536) {
+            b.put(0, 1); // ISLAST = 0
+            b.put(0, 2); // MNIBBLES = 4
+            b.put((chunk.len() - 1) as u64, 16); // MLEN - 1
+            b.put(1, 1); // ISUNCOMPRESSED
+            b.align();
+            b.out.extend_from_slice(chunk);
+        }
+        b.put(1, 1); // ISLAST
+        b.put(1, 1); // ISLASTEMPTY
+        b.align();
+        b.out
+    }
+
+    struct Collect {
+        head: Option<(u16, String)>,
+        pieces: Vec<Vec<u8>>,
+    }
+
+    impl BodySink for Collect {
+        fn head(&mut self, url: &Url, status: u16, _: &[(String, String)]) {
+            self.head = Some((status, url.path().to_owned()));
+        }
+        fn data(&mut self, bytes: &[u8]) {
+            self.pieces.push(bytes.to_vec());
+        }
+    }
+
+    #[test]
+    fn streaming_body_in_pieces_with_decoding_and_redirect() {
+        let port = serve(handler, 8);
+        let c = local_client();
+        for path in ["/big-gzip", "/big-br", "/big-deflate"] {
+            let mut sink = Collect {
+                head: None,
+                pieces: Vec::new(),
+            };
+            let u = Url::parse(&format!("http://127.0.0.1:{port}{path}")).expect("url");
+            let r = c.get_streaming(&u, &mut sink).expect("stream");
+            let joined: Vec<u8> = sink.pieces.concat();
+            assert_eq!(joined, big_body(), "{path}: streamed bytes equal the body");
+            assert_eq!(r.body, joined);
+            assert!(sink.pieces.len() > 3, "{path}: delivered in {} pieces", sink.pieces.len());
+        }
+        // redirects are followed and only the final response reaches the sink
+        let mut sink = Collect {
+            head: None,
+            pieces: Vec::new(),
+        };
+        let u = Url::parse(&format!("http://127.0.0.1:{port}/redirect")).expect("url");
+        let r = c.get_streaming(&u, &mut sink).expect("stream");
+        assert_eq!(sink.head, Some((200, "/chunked".to_owned())));
+        assert_eq!(sink.pieces.concat(), b"hello, world");
+        assert_eq!(r.redirects, 1);
+        // a cache hit is delivered in one piece
+        let mut sink = Collect {
+            head: None,
+            pieces: Vec::new(),
+        };
+        let r = c.get_streaming(&u, &mut sink).expect("cached");
+        assert!(r.from_cache);
+        assert_eq!(sink.pieces.concat(), b"hello, world");
     }
 
     fn local_client() -> Client {
