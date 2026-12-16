@@ -18,6 +18,14 @@ may contain breaking changes.
   headings and table cells maps to it. Hacker News' 85%-wide main table is now centred
   (`screenshots/v0.6.0/hn-center.png`).
 
+### Fixed
+- **Hacker News story rows no longer carry extra vertical space** (story pitch ~66 px → ~35 px,
+  close to Chrome): a block inside inline content (HN's vote arrow `<div>` inside `<a>`) now sits
+  in an anonymous block of its own height, without empty line boxes above and below it; a table
+  row's own `height` is honoured as a minimum (HN's `<tr class="spacer" style="height:5px">`);
+  and a shrink-to-fit table's max-content width now adds up its columns instead of taking the
+  widest row, so subtext lines no longer wrap (`screenshots/v0.6.0/hn-rows.png`).
+
 ## [0.5.0] — unreleased · Sprint 5 — "modern layout"
 
 Engine **Alnilam 0.5.0**, browser **Oriuom 0.5.0**. Sprint complete on branch `sprint-5`

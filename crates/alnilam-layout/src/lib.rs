@@ -924,6 +924,12 @@ impl<'a> Ctx<'a> {
         self.style(n).is_some_and(|s| s.display.is_block_level() && !s.out_of_flow()) && !matches!(self.doc.get(n).data, NodeData::Text(_))
     }
 
+    /// A block-level element laid out inside inline content (block-in-inline split).
+    fn is_block_in_inline(&self, n: NodeId) -> bool {
+        self.doc.element(n).is_some_and(|e| e.name != "br" && e.name != "img" && e.name != "svg")
+            && self.style(n).is_some_and(|s| s.display.is_block_level() && !s.out_of_flow())
+    }
+
     fn is_img(&self, n: NodeId) -> bool {
         matches!(self.doc.tag(n), Some("img" | "svg"))
     }
@@ -1696,6 +1702,10 @@ impl<'a> Ctx<'a> {
                     let inner = Self::clamp_w(s, self.grid_max_content(n, s), 0.0);
                     return inner + extra + margins;
                 }
+                if s.display == Display::Table {
+                    let inner = Self::clamp_w(s, self.table_max_content(n, s), 0.0);
+                    return inner + extra + margins;
+                }
                 let kids = &self.doc.get(n).children;
                 let flex_row = s.display.is_flex() && matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
                 let inner = if flex_row || s.display == Display::TableRow {
@@ -2169,11 +2179,23 @@ impl<'a> Ctx<'a> {
                 }
             }
             let (x, w) = (lx, lw);
+            // a block inside inline content sits in an anonymous block box of its own: the empty
+            // line boxes on either side of it take no height, and its line has no strut
+            let block_break = |i: usize| {
+                items
+                    .get(i)
+                    .is_some_and(|it| matches!(it.kind, ItemKind::Break) && self.is_block_in_inline(it.node))
+            };
+            if le == ls && (block_break(le) || (ls == n_items && ls > 0 && block_break(ls - 1))) {
+                continue;
+            }
+            let lone_block = le == ls + 1 && matches!(items[ls].kind, ItemKind::Atomic { .. }) && self.is_block_in_inline(items[ls].node);
             // vertical metrics: max ascent above baseline / descent below, with vertical-align shifts
-            let (mut above, mut below) = strut;
+            let (mut above, mut below) = if lone_block { (0.0, 0.0) } else { strut };
             shifts.clear();
             for it in &items[ls..le] {
                 let (a, b, dy) = match &it.kind {
+                    ItemKind::Atomic { h, .. } if lone_block => (*h, 0.0, 0.0),
                     ItemKind::Atomic { h, .. } => {
                         let h = *h;
                         match it.style.vertical_align {
@@ -2750,6 +2772,54 @@ impl<'a> Ctx<'a> {
             .collect()
     }
 
+    /// Column max-content widths of a table (single-span cells first, then spanning cells spread).
+    fn table_col_widths(&self, grid: &[Vec<(NodeId, usize)>], ncols: usize, sp: f32) -> Vec<f32> {
+        let mut colw = vec![0.0f32; ncols];
+        let mut spanning = Vec::new();
+        for row in grid {
+            let mut col = 0;
+            for &(cell, span) in row {
+                let w = self.max_content(cell);
+                if span == 1 {
+                    if let Some(c) = colw.get_mut(col) {
+                        *c = c.max(w);
+                    }
+                } else {
+                    spanning.push((col, span, w));
+                }
+                col += span;
+            }
+        }
+        for (col, span, w) in spanning {
+            let end = (col + span).min(ncols);
+            if col >= end {
+                continue;
+            }
+            let have: f32 = colw[col..end].iter().sum::<f32>() + sp * (end - col).saturating_sub(1) as f32;
+            if w > have {
+                let add = (w - have) / (end - col) as f32;
+                for c in &mut colw[col..end] {
+                    *c += add;
+                }
+            }
+        }
+        colw
+    }
+
+    /// Max-content width of a table's content box: its columns side by side (not row by row).
+    fn table_max_content(&self, n: NodeId, s: &ComputedStyle) -> f32 {
+        let (rows, captions, anon) = self.table_rows(n);
+        let grid: Vec<Vec<(NodeId, usize)>> = rows.iter().map(|&r| self.row_cells(r)).collect();
+        let ncols = grid.iter().map(|r| r.iter().map(|c| c.1).sum::<usize>()).max().unwrap_or(0);
+        let sp = s.border_spacing;
+        let cols = if ncols == 0 {
+            0.0
+        } else {
+            self.table_col_widths(&grid, ncols, sp).iter().sum::<f32>() + sp * (ncols + 1) as f32
+        };
+        captions.iter().chain(anon.iter()).map(|&c| self.max_content(c)).fold(cols, f32::max)
+    }
+
     /// Table formatting context (auto layout approximation). Returns the content height used.
     fn table(&mut self, n: NodeId, s: &'a ComputedStyle, cx: f32, cy: f32, cw: f32) -> f32 {
         let (rows, captions, anon) = self.table_rows(n);
@@ -2787,31 +2857,7 @@ impl<'a> Ctx<'a> {
             }
             return y - cy;
         }
-        // column max-content widths (single-span cells first, then spread spanning cells)
-        let mut colw = vec![0.0f32; ncols];
-        let mut spanning = Vec::new();
-        for row in &grid {
-            let mut col = 0;
-            for &(cell, span) in row {
-                let w = self.max_content(cell);
-                if span == 1 {
-                    colw[col] = colw[col].max(w);
-                } else {
-                    spanning.push((col, span, w));
-                }
-                col += span;
-            }
-        }
-        for (col, span, w) in spanning {
-            let end = (col + span).min(ncols);
-            let have: f32 = colw[col..end].iter().sum::<f32>() + sp * (end - col).saturating_sub(1) as f32;
-            if w > have {
-                let add = (w - have) / (end - col).max(1) as f32;
-                for c in &mut colw[col..end] {
-                    *c += add;
-                }
-            }
-        }
+        let mut colw = self.table_col_widths(&grid, ncols, sp);
         let avail = (cw - sp * (ncols + 1) as f32).max(0.0);
         let total: f32 = colw.iter().sum();
         if total > avail && total > 0.0 {
@@ -2853,7 +2899,9 @@ impl<'a> Ctx<'a> {
                 x_off += w + sp;
                 col = end;
             }
-            let row_h = cells.iter().map(|c| c.1).fold(0.0, f32::max);
+            // a row's own `height` is a minimum (e.g. HN's `<tr class=spacer style="height:5px">`)
+            let min_row_h = row_style.and_then(Self::spec_content_h).unwrap_or(0.0);
+            let row_h = cells.iter().map(|c| c.1).fold(min_row_h, f32::max);
             // stretch cell boxes to the row height; vertical-align content (middle by default)
             for (k, &(start, h, cell)) in cells.iter().enumerate() {
                 let end = cells.get(k + 1).map(|c| c.0).unwrap_or(self.out.len());
@@ -3550,6 +3598,31 @@ mod tests {
             .position(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == 50.0));
         assert!(child.is_some_and(|c| c > at && c < end));
         assert_eq!(box_w(&r, 201.0).y, 100.0);
+    }
+
+    #[test]
+    fn hn_story_rows_have_no_extra_vertical_space() {
+        // HN story markup: a block div inside an inline <a> in the vote cell, a spacer row with `height`
+        let html = "<html><head><style>td{font-size:10pt} .votearrow{width:10px;height:10px;border:0;margin:3px 2px 6px}</style></head><body style='margin:0'><table border=0 cellpadding=0 cellspacing=0><tr><td align=right valign=top><span>1.</span></td><td valign=top><center><a href=x><div class=votearrow></div></a></center></td><td><span><a>Title</a></span></td></tr><tr><td colspan=2></td><td style='font-size:7pt'>sub text that is long</td></tr><tr style='height:5px'></tr><tr><td>2.</td></tr></table>";
+        let (d, r) = run_with(html, 800.0, &IntrinsicSizes::new());
+        let rows: Vec<Rect> = r
+            .fragments
+            .iter()
+            .filter_map(|f| match f {
+                Fragment::Box { node, border_box, .. } if d.tag(*node) == Some("tr") => Some(*border_box),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 4);
+        // vote cell: 3 + 10 + 6 px, no empty line boxes around the block-in-inline div
+        assert!((rows[0].h - 19.0).abs() < 0.5, "story row {}", rows[0].h);
+        // the subtext stays on one line: the table is as wide as its columns side by side
+        let sub: Vec<_> = texts(&r).into_iter().filter(|t| t.0 == "sub" || t.0 == "long").collect();
+        assert_eq!(sub.len(), 2);
+        assert!((sub[0].2 - sub[1].2).abs() < 0.1, "subtext wrapped: {sub:?}");
+        // the spacer row's own height is honoured
+        assert!((rows[2].h - 5.0).abs() < 0.01, "spacer {}", rows[2].h);
+        assert!(rows[2].y >= rows[1].y + rows[1].h - 0.01);
     }
 
     #[test]
