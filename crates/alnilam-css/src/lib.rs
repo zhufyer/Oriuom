@@ -12,6 +12,9 @@
 //!   cascade time; see [`Declaration::raw`])
 #![forbid(unsafe_code)]
 
+mod background;
+pub use background::*;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color {
     pub r: u8,
@@ -480,6 +483,10 @@ pub const SUPPORTED_PROPERTIES: &[&str] = &[
     "color",
     "background",
     "background-color",
+    "background-image",
+    "background-repeat",
+    "background-position",
+    "background-size",
     "font-size",
     "font-weight",
     "font",
@@ -1208,12 +1215,18 @@ pub fn expand_declaration(name: &str, val: &str, important: bool, out: &mut Vec<
         "background" => {
             let c = value.iter().find(|v| matches!(v, Value::Color(_))).cloned();
             let none = value.iter().any(|v| matches!(v, Value::Keyword(k) if k == "none"));
+            // `None` = an image function the painter cannot draw: keep the longhands (and any
+            // earlier color, as a fallback) untouched
+            let layers = expand_background_shorthand(&value);
             match c {
                 Some(c) => push(out, "background-color".into(), vec![c]),
-                None if none || value.iter().all(|v| !matches!(v, Value::Func(_))) => {
+                None if none || layers.is_some() || value.iter().all(|v| !matches!(v, Value::Func(_))) => {
                     push(out, "background-color".into(), vec![Value::Color(Color::TRANSPARENT)])
                 }
                 None => {}
+            }
+            for (n, v) in layers.unwrap_or_default() {
+                push(out, n.into(), v);
             }
         }
         "border"
@@ -2042,8 +2055,14 @@ mod tests {
             })
             .collect();
         assert_eq!(s.rules.len(), 5, "{sels:?}");
-        assert_eq!(s.rules[0].declarations.len(), 1, "background: url() alone sets no color");
-        assert_eq!(s.rules[0].declarations[0].value, vec![Value::Color(Color::rgb(255, 0, 0))]);
+        let d0 = &s.rules[0].declarations;
+        assert!(d0
+            .iter()
+            .any(|d| d.name == "background-image" && matches!(&d.value[0], Value::Func(f) if f.contains("</svg>"))));
+        assert_eq!(
+            d0.iter().find(|d| d.name == "color").map(|d| d.value.clone()),
+            Some(vec![Value::Color(Color::rgb(255, 0, 0))])
+        );
         assert_eq!(s.rules[1].selectors[0].parts[0].0.classes, vec!["f".to_owned()]);
         assert!(s.rules[2].selectors[0].parts[0].0.pseudos.contains(&PseudoClass::Before), "b::before kept");
         assert!(s.rules[3].declarations[0].important);

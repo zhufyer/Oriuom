@@ -18,6 +18,20 @@ may contain breaking changes.
   headings and table cells maps to it. Hacker News' 85%-wide main table is now centred
   (`screenshots/v0.6.0/hn-center.png`).
 
+- **CSS background images and gradients**: `background-image: url()` (PNG, JPEG, WebP, SVG,
+  including `data:` URLs) and `linear-gradient()` / `repeating-linear-gradient()` (angles, `to`
+  sides and corners, positioned stops, premultiplied interpolation, legacy `-webkit-` syntax);
+  `background-repeat` (`repeat`, `no-repeat`, `repeat-x`, `repeat-y`; `space`/`round` repeat),
+  `background-position` (keywords, px, %, edge offsets such as `right 10px top`),
+  `background-size` (`auto`, `cover`, `contain`, px, %), and the `background` shorthand with
+  `position / size`. Stylesheet URLs resolve against the stylesheet; images referenced from
+  inline `style` attributes are queued by the preload scanner and the streaming parser, others
+  go through the shared fetch cache and are decoded in parallel. Painted with a tiled sampler
+  (bilinear, wrapping on repeated axes) under the border box, positioned on the padding box.
+  One layer per element (later comma-separated layers are ignored). Example:
+  `examples/backgrounds.html` (`screenshots/v0.6.0/backgrounds.png`).
+- `examples/transforms.html` gained nested rotate-in-rotate and skew-in-rotate cases.
+
 - **Ancestor transforms compose into a rotated/skewed descendant**: a matrix-transformed box
   inside another is drawn with the combined `outer · inner` matrix (the outer group is split
   around it in paint order), so content is resampled once instead of once per level; a rotated

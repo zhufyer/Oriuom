@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Oriuom backgrounds</title>
+<style>
+body { margin: 0; padding: 24px; font: 15px sans-serif; background: #f4f6fa; color: #1b2330; }
+h1 { font-size: 24px; margin: 0 0 18px; }
+.grid { display: grid; grid-template-columns: repeat(4, 200px); gap: 28px 24px; }
+.box { height: 130px; border: 3px solid #1b2330; background-color: #fff; }
+.label { font-size: 12px; color: #556; margin-top: 6px; }
+.tile { background-image: url(img/star.png); }
+.norep { background: #fff url(img/star.png) no-repeat center; }
+.rx { background: #fff url(img/star.png) repeat-x 0 50%; }
+.ry { background-image: url(img/star.png); background-repeat: repeat-y; background-position: right 10px top; }
+.cover { background: url(img/sunset.jpg) center / cover no-repeat; }
+.contain { background: #222 url(img/sunset.jpg) no-repeat 50% 50%; background-size: contain; }
+.pxsize { background: url(img/sunset.jpg) 10px 10px / 80px 60px; }
+.pct { background: url(img/star.png) 0 0 / 25% 50%; }
+.svg { background: #fff url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'><circle cx='20' cy='20' r='14' fill='%232f6fde'/><rect x='0' y='0' width='8' height='8' fill='%23e0533d'/></svg>"); }
+.lg1 { background: linear-gradient(#2f6fde, #9be7c4); }
+.lg2 { background: linear-gradient(to right, #e0533d 0%, #e5a823 50%, #31a36b 100%); }
+.lg3 { background: linear-gradient(45deg, rgba(138,79,216,.9), transparent 70%), #ffd75e; }
+.lg4 { background: repeating-linear-gradient(-45deg, #1b2330 0 10px, #ffd75e 10px 20px); }
+.lg5 { background: linear-gradient(to bottom right, #1f9bb0, #13305f); }
+.lg6 { background: -webkit-linear-gradient(top, #fff, #c9d6ee 60%, #5a6f96); }
+.inline { background: linear-gradient(90deg, #ffd75e, #e5a823); padding: 2px 6px; }
+.banner { margin-top: 28px; padding: 18px 24px; color: #fff; font-size: 20px; font-weight: bold; border-radius: 0;
+          background: #13305f url(img/sunset.jpg) center 35% / cover no-repeat; text-shadow: 0 1px 2px #000; }
+</style></head>
+<body>
+<h1>CSS backgrounds: images, repeat, position, size, gradients</h1>
+<div class="grid">
+  <div><div class="box tile"></div><div class="label">url() repeat (default)</div></div>
+  <div><div class="box norep"></div><div class="label">no-repeat center</div></div>
+  <div><div class="box rx"></div><div class="label">repeat-x, 0 50%</div></div>
+  <div><div class="box ry"></div><div class="label">repeat-y, right 10px top</div></div>
+  <div><div class="box cover"></div><div class="label">JPEG, center / cover</div></div>
+  <div><div class="box contain"></div><div class="label">contain on #222</div></div>
+  <div><div class="box pxsize"></div><div class="label">10px 10px / 80px 60px</div></div>
+  <div><div class="box pct"></div><div class="label">size 25% 50%</div></div>
+  <div><div class="box svg"></div><div class="label">SVG data: URL, tiled</div></div>
+  <div><div class="box lg1"></div><div class="label">linear-gradient (to bottom)</div></div>
+  <div><div class="box lg2"></div><div class="label">to right, 3 stops</div></div>
+  <div><div class="box lg3"></div><div class="label">45deg + alpha over color</div></div>
+  <div><div class="box lg4"></div><div class="label">repeating-linear-gradient</div></div>
+  <div><div class="box lg5"></div><div class="label">to bottom right</div></div>
+  <div><div class="box lg6"></div><div class="label">-webkit- legacy syntax</div></div>
+  <div><p>Inline <span class="inline">gradient</span> span.</p></div>
+</div>
+<div class="banner">Banner: background shorthand with position / cover</div>
+</body></html>

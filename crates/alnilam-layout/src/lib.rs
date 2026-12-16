@@ -1988,7 +1988,7 @@ impl<'a> Ctx<'a> {
                 let (start_side, end_side) = if rtl { (1, 3) } else { (3, 1) };
                 let margin_start = nz(st.margin[start_side]);
                 let margin_end = nz(st.margin[end_side]);
-                let decorated = st.paints() && (st.background.a > 0 || st.border.iter().any(|&b| b > 0.0))
+                let decorated = st.paints() && (st.background.a > 0 || st.has_bg_image() || st.border.iter().any(|&b| b > 0.0))
                     || st.padding.iter().any(|&p| p > 0.0)
                     || margin_start != 0.0
                     || margin_end != 0.0;
@@ -2375,7 +2375,7 @@ impl<'a> Ctx<'a> {
             for (b, (l, r)) in ordered {
                 let ib = &boxes[b as usize];
                 let st = ib.style;
-                if !st.paints() || (st.background.a == 0 && st.border.iter().all(|&b| b == 0.0)) {
+                if !st.paints() || (st.background.a == 0 && !st.has_bg_image() && st.border.iter().all(|&b| b == 0.0)) {
                     continue;
                 }
                 let asc = self.fm.ascent(st.font_size);

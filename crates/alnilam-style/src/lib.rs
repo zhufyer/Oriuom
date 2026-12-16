@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use alnilam_css::{parse_stylesheet, Color, Combinator, Compound, Declaration, MediaEnv, PseudoClass, Rule, Selector, Stylesheet, Unit, Value};
+use alnilam_css::{parse_stylesheet, Background, Color, Combinator, Compound, Declaration, MediaEnv, PseudoClass, Rule, Selector, Stylesheet, Unit, Value};
 use alnilam_dom::{Document, ElementData, NodeData, NodeId};
 
 mod grid;
@@ -410,6 +410,8 @@ pub struct ComputedStyle {
     pub caption_bottom: bool,
     /// `clear`: bit 1 = left, bit 2 = right
     pub clear: u8,
+    /// `background-image` and its repeat / position / size (`None` = all initial).
+    pub bg: Option<Arc<Background>>,
 }
 
 impl ComputedStyle {
@@ -474,6 +476,7 @@ impl ComputedStyle {
             masked: false,
             caption_bottom: false,
             clear: 0,
+            bg: None,
         }
     }
 
@@ -525,6 +528,11 @@ impl ComputedStyle {
     #[inline]
     pub fn paints(&self) -> bool {
         self.visible && !self.transparent
+    }
+    /// Has a `background-image`?
+    #[inline]
+    pub fn has_bg_image(&self) -> bool {
+        self.bg.as_ref().is_some_and(|b| b.image.is_some())
     }
     /// Does this element establish a stacking context (CSS 2.1 Appendix E, CSS Positioned Layout 3)?
     /// Positioned with an integer `z-index`; `fixed` and `sticky` always; `opacity < 1`; any `transform`.
@@ -1115,6 +1123,7 @@ pub fn fill_generated_content(doc: &mut Document, styles: &StyleMap) {
 fn finalize(s: &mut ComputedStyle, parent: &ComputedStyle, e: &ElementData) {
     if s.masked {
         s.background = Color::TRANSPARENT;
+        s.bg = None;
     }
     for i in 0..4 {
         s.border[i] = if s.border_style[i] == BorderStyle::None { 0.0 } else { s.border_spec[i] };
@@ -1125,6 +1134,7 @@ fn finalize(s: &mut ComputedStyle, parent: &ComputedStyle, e: &ElementData) {
         s.padding = [0.0; 4];
         s.border = [0.0; 4];
         s.background = Color::TRANSPARENT;
+        s.bg = None;
         s.width = None;
         s.height = None;
         s.min_width = None;
@@ -1517,6 +1527,51 @@ fn len(v: &Value, font: f32, pct_base: Option<f32>, env: &Env) -> Option<f32> {
     }
 }
 
+/// Apply one background longhand.
+fn apply_background(s: &mut ComputedStyle, name: &str, values: &[Value], fs: f32, env: &Env) {
+    let px_of = |v: &Value| len(v, fs, None, env);
+    if name == "background-image" && s.bg.is_none() && !values.first().is_some_and(alnilam_css::is_supported_image) {
+        return; // `none` (or an unpaintable image) on an element without a background layer
+    }
+    let b = Arc::make_mut(s.bg.get_or_insert_with(|| Arc::new(Background::default())));
+    match name {
+        "background-image" => b.image = values.first().and_then(|v| alnilam_css::parse_bg_image(v, &px_of)),
+        "background-repeat" => {
+            if let Some((x, y)) = alnilam_css::parse_bg_repeat(values) {
+                b.repeat_x = x;
+                b.repeat_y = y;
+            }
+        }
+        "background-position" => {
+            if let Some((x, y)) = alnilam_css::parse_bg_position(values, &px_of) {
+                b.pos_x = x;
+                b.pos_y = y;
+            }
+        }
+        "background-position-x" => {
+            if let Some((x, _)) = alnilam_css::parse_bg_position(&values[..1], &px_of) {
+                b.pos_x = x;
+            }
+        }
+        "background-position-y" => {
+            let y = match values.first() {
+                Some(Value::Keyword(k)) if k == "left" || k == "right" => None,
+                Some(v @ Value::Keyword(_)) => alnilam_css::parse_bg_position(std::slice::from_ref(v), &px_of).map(|p| p.1),
+                Some(v) => alnilam_css::parse_bg_position(&[Value::Keyword("center".into()), v.clone()], &px_of).map(|p| p.1),
+                None => None,
+            };
+            if let Some(y) = y {
+                b.pos_y = y;
+            }
+        }
+        _ => {
+            if let Some(sz) = alnilam_css::parse_bg_size(values, &px_of) {
+                b.size = sz;
+            }
+        }
+    }
+}
+
 /// Substitute `var()` references from the element's custom properties, re-parse and apply.
 fn apply_with_vars(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &Env) {
     let Some(raw) = &d.raw else { return };
@@ -1676,6 +1731,7 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             "display" if kw == "initial" => s.display = init.display,
             "color" if kw == "initial" => s.color = init.color,
             "background-color" => s.background = init.background,
+            "background-image" => s.bg = None,
             "width" => s.width = None,
             "height" => s.height = None,
             "max-width" => s.max_width = None,
@@ -1727,6 +1783,9 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             Value::Keyword(k) if k == "currentcolor" => s.background = s.color,
             _ => {}
         },
+        "background-image" | "background-repeat" | "background-position" | "background-position-x" | "background-position-y" | "background-size" => {
+            apply_background(s, name, &d.value, fs, env)
+        }
         "font-size" => {
             s.font_size = match (v, kw) {
                 (Value::Length(n, Unit::Percent), _) => parent.font_size * n / 100.0,

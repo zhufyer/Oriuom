@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use alnilam_css::Color;
+use alnilam_css::{Background, BgImage, BgSize, Color, GradientDir};
 use alnilam_dom::NodeId;
 pub use alnilam_image::Image;
 pub use alnilam_layout::SharedStr;
@@ -19,6 +19,17 @@ const OBLIQUE_SKEW: f32 = 0.2126;
 
 /// Decoded images by `<img>` node.
 pub type ImageMap = HashMap<NodeId, Arc<Image>>;
+
+/// What the painter needs for an element's background layer.
+#[derive(Debug, Clone)]
+pub struct BgPaint {
+    pub spec: Arc<Background>,
+    /// Decoded `url()` image with its intrinsic (CSS px) size; `None` for gradients.
+    pub image: Option<(Arc<Image>, f32, f32)>,
+}
+
+/// Background layers by element.
+pub type BgMap = HashMap<NodeId, BgPaint>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayItem {
@@ -70,6 +81,27 @@ pub enum DisplayItem {
         y1: f32,
     },
     PopTransform,
+    /// `image` scaled to `tile`, repeated along the flagged axes, painted inside `area`.
+    Pattern {
+        area: Rect,
+        tile: Rect,
+        repeat_x: bool,
+        repeat_y: bool,
+        image: Arc<Image>,
+    },
+    /// A linear gradient filling `tile` (repeated along the flagged axes), painted inside `area`.
+    /// `dir` is the unit gradient vector, `len` the gradient line length and `stops` positions
+    /// are fractions of it (0 at the start, relative to the tile centre minus `len / 2`).
+    Gradient {
+        area: Rect,
+        tile: Rect,
+        repeat_x: bool,
+        repeat_y: bool,
+        dir: [f32; 2],
+        len: f32,
+        stops: Arc<[(Color, f32)]>,
+        repeating: bool,
+    },
 }
 
 /// Vertical extent of `src` mapped through `m`.
@@ -104,7 +136,11 @@ fn transform_end(dl: &[DisplayItem], start: usize) -> usize {
 impl DisplayItem {
     fn bounds(&self) -> (f32, f32) {
         match self {
-            DisplayItem::Solid { rect, .. } | DisplayItem::Border { rect, .. } | DisplayItem::Image { rect, .. } => (rect.y, rect.y + rect.h),
+            DisplayItem::Solid { rect, .. }
+            | DisplayItem::Border { rect, .. }
+            | DisplayItem::Image { rect, .. }
+            | DisplayItem::Pattern { area: rect, .. }
+            | DisplayItem::Gradient { area: rect, .. } => (rect.y, rect.y + rect.h),
             DisplayItem::Text { y, size, .. } => (*y - size * 0.3, *y + size * 1.4),
             DisplayItem::PushTransform { y0, y1, .. } => (*y0, *y1),
             DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::PushOpacity { .. } | DisplayItem::PopOpacity | DisplayItem::PopTransform => {
@@ -141,6 +177,10 @@ impl DisplayItem {
                 src.y += dy;
                 *y0 += dy;
                 *y1 += dy;
+            }
+            DisplayItem::Pattern { area, tile, .. } | DisplayItem::Gradient { area, tile, .. } => {
+                *area = mv(area);
+                *tile = mv(tile);
             }
             DisplayItem::PopClip | DisplayItem::PopOpacity | DisplayItem::PopTransform => {}
         }
@@ -194,21 +234,188 @@ pub fn build_display_list(frags: &[Fragment]) -> Vec<DisplayItem> {
 }
 
 pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> Vec<DisplayItem> {
+    build_display_list_full(frags, images, &BgMap::new())
+}
+
+/// Size of one background tile in a `w × h` positioning area (CSS Backgrounds 3 §3.9).
+fn tile_size(size: &BgSize, w: f32, h: f32, intrinsic: Option<(f32, f32)>) -> (f32, f32) {
+    let ratio = intrinsic.filter(|&(iw, ih)| iw > 0.0 && ih > 0.0);
+    match (size, ratio) {
+        (BgSize::Cover | BgSize::Contain, Some((iw, ih))) => {
+            let (sx, sy) = (w / iw, h / ih);
+            let k = if matches!(size, BgSize::Cover) { sx.max(sy) } else { sx.min(sy) };
+            (iw * k, ih * k)
+        }
+        (BgSize::Explicit(Some(a), Some(b)), _) => (a.resolve(w), b.resolve(h)),
+        (BgSize::Explicit(Some(a), None), Some((iw, ih))) => {
+            let tw = a.resolve(w);
+            (tw, tw * ih / iw)
+        }
+        (BgSize::Explicit(None, Some(b)), Some((iw, ih))) => {
+            let th = b.resolve(h);
+            (th * iw / ih, th)
+        }
+        (BgSize::Explicit(Some(a), None), None) => (a.resolve(w), intrinsic.map_or(h, |i| i.1)),
+        (BgSize::Explicit(None, Some(b)), None) => (intrinsic.map_or(w, |i| i.0), b.resolve(h)),
+        _ => intrinsic.unwrap_or((w, h)),
+    }
+}
+
+/// Display items for an element's background layer over the border box `bb`.
+fn push_background(dl: &mut Vec<DisplayItem>, bb: &Rect, border: &[f32; 4], bp: &BgPaint) {
+    let spec = &*bp.spec;
+    let Some(img) = &spec.image else { return };
+    if bb.w <= 0.0 || bb.h <= 0.0 {
+        return;
+    }
+    // positioned against the padding box, painted over the border box (the initial
+    // `background-origin` / `background-clip`)
+    let area = Rect {
+        x: bb.x + border[3],
+        y: bb.y + border[0],
+        w: (bb.w - border[1] - border[3]).max(0.0),
+        h: (bb.h - border[0] - border[2]).max(0.0),
+    };
+    let intrinsic = bp.image.as_ref().map(|(_, w, h)| (*w, *h));
+    if matches!(img, BgImage::Url(_)) && intrinsic.is_none() {
+        return; // not loaded
+    }
+    let (tw, th) = tile_size(&spec.size, area.w, area.h, intrinsic);
+    if !(tw >= 0.5 && th >= 0.5 && tw.is_finite() && th.is_finite()) {
+        return;
+    }
+    let tile = Rect {
+        x: area.x + spec.pos_x.pct / 100.0 * (area.w - tw) + spec.pos_x.px,
+        y: area.y + spec.pos_y.pct / 100.0 * (area.h - th) + spec.pos_y.px,
+        w: tw,
+        h: th,
+    };
+    match (img, &bp.image) {
+        (BgImage::Url(_), Some((image, _, _))) => dl.push(DisplayItem::Pattern {
+            area: *bb,
+            tile,
+            repeat_x: spec.repeat_x,
+            repeat_y: spec.repeat_y,
+            image: Arc::clone(image),
+        }),
+        (BgImage::Linear(g), _) => {
+            let (dx, dy) = match g.dir {
+                GradientDir::Angle(a) => (a.sin(), -a.cos()),
+                GradientDir::Corner(sx, sy) => {
+                    // perpendicular to the diagonal joining the other two corners
+                    let (vx, vy) = (sx as f32 * th, sy as f32 * tw);
+                    let n = (vx * vx + vy * vy).sqrt().max(1e-6);
+                    (vx / n, vy / n)
+                }
+            };
+            let len = (tw * dx).abs() + (th * dy).abs();
+            if len < 1e-3 {
+                return;
+            }
+            dl.push(DisplayItem::Gradient {
+                area: *bb,
+                tile,
+                repeat_x: spec.repeat_x,
+                repeat_y: spec.repeat_y,
+                dir: [dx, dy],
+                len,
+                stops: resolve_stops(&g.stops, len).into(),
+                repeating: g.repeating,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Gradient stop positions as fractions of the gradient line (CSS Images 3 §3.5.3).
+fn resolve_stops(stops: &[(Color, Option<alnilam_css::LenPct>)], len: f32) -> Vec<(Color, f32)> {
+    let n = stops.len();
+    let mut pos: Vec<Option<f32>> = stops.iter().map(|(_, p)| p.map(|p| p.pct / 100.0 + p.px / len)).collect();
+    if let Some(f) = pos.first_mut() {
+        f.get_or_insert(0.0);
+    }
+    if let Some(l) = pos.last_mut() {
+        l.get_or_insert(1.0);
+    }
+    // a stop before an earlier one moves up to it
+    let mut max = f32::NEG_INFINITY;
+    for p in pos.iter_mut().flatten() {
+        max = max.max(*p);
+        *p = max;
+    }
+    // runs of unpositioned stops are spread evenly between their neighbours
+    let mut i = 0;
+    while i < n {
+        if pos[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i - 1; // the first stop is always positioned
+        let mut end = i;
+        while pos[end].is_none() {
+            end += 1;
+        }
+        let (a, b) = (pos[start].unwrap_or(0.0), pos[end].unwrap_or(1.0));
+        for (k, p) in pos.iter_mut().enumerate().take(end).skip(i) {
+            *p = Some(a + (b - a) * (k - start) as f32 / (end - start) as f32);
+        }
+        i = end;
+    }
+    stops.iter().zip(pos).map(|((c, _), p)| (*c, p.unwrap_or(0.0))).collect()
+}
+
+/// Color of a gradient at position `t` (fractions), interpolated with premultiplied alpha.
+fn gradient_color(stops: &[(Color, f32)], t: f32) -> [u8; 4] {
+    let px = |c: &Color| [c.r, c.g, c.b, c.a];
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return [0; 4];
+    };
+    if t <= first.1 {
+        return px(&first.0);
+    }
+    if t >= last.1 {
+        return px(&last.0);
+    }
+    for w in stops.windows(2) {
+        let ((c0, p0), (c1, p1)) = (w[0], w[1]);
+        if t <= p1 {
+            if p1 - p0 <= 1e-6 {
+                return px(&c1);
+            }
+            let k = (t - p0) / (p1 - p0);
+            let a0 = c0.a as f32 / 255.0;
+            let a1 = c1.a as f32 / 255.0;
+            let a = a0 + (a1 - a0) * k;
+            if a <= 0.0 {
+                return [0; 4];
+            }
+            let ch = |x0: u8, x1: u8| ((x0 as f32 * a0 + (x1 as f32 * a1 - x0 as f32 * a0) * k) / a).round().clamp(0.0, 255.0) as u8;
+            return [ch(c0.r, c1.r), ch(c0.g, c1.g), ch(c0.b, c1.b), (a * 255.0).round() as u8];
+        }
+    }
+    px(&last.0)
+}
+
+/// Display list with `<img>` images and element background layers.
+pub fn build_display_list_full(frags: &[Fragment], images: &ImageMap, backgrounds: &BgMap) -> Vec<DisplayItem> {
     let mut dl = Vec::with_capacity(frags.len());
     for f in frags {
         match f {
             Fragment::Box {
+                node,
                 border_box,
                 background,
                 border,
                 border_colors,
-                ..
             } => {
                 if background.a > 0 && border_box.w > 0.0 && border_box.h > 0.0 {
                     dl.push(DisplayItem::Solid {
                         rect: *border_box,
                         color: *background,
                     });
+                }
+                if let Some(bp) = backgrounds.get(node) {
+                    push_background(&mut dl, border_box, border, bp);
                 }
                 if border.iter().zip(border_colors).any(|(w, c)| *w > 0.0 && c.a > 0) {
                     dl.push(DisplayItem::Border {
@@ -691,8 +898,121 @@ impl Band<'_> {
                 self.glyphs = cache;
             }
             DisplayItem::Image { rect, image } => self.image(*rect, image),
+            DisplayItem::Pattern {
+                area,
+                tile,
+                repeat_x,
+                repeat_y,
+                image,
+            } => {
+                let (iw, ih) = (image.width as f32, image.height as f32);
+                if image.width == 0 || image.height == 0 {
+                    return;
+                }
+                let (kx, ky) = (iw / tile.w, ih / tile.h);
+                let (rx, ry) = (*repeat_x, *repeat_y);
+                self.pattern(*area, *tile, rx, ry, |lx, ly| {
+                    // bilinear, wrapping across tile edges along repeated axes
+                    let fx = lx * kx - 0.5;
+                    let fy = ly * ky - 0.5;
+                    let idx = |f: f32, n: u32, wrap: bool| -> (u32, u32, f32) {
+                        let fl = f.floor();
+                        let t = f - fl;
+                        let i = fl as i64;
+                        let n = n as i64;
+                        if wrap {
+                            (i.rem_euclid(n) as u32, (i + 1).rem_euclid(n) as u32, t)
+                        } else {
+                            let a = i.clamp(0, n - 1);
+                            let b = (i + 1).clamp(0, n - 1);
+                            (a as u32, b as u32, if i < 0 || i + 1 >= n { 0.0 } else { t })
+                        }
+                    };
+                    let (x0, x1, tx) = idx(fx, image.width, rx);
+                    let (y0, y1, ty) = idx(fy, image.height, ry);
+                    let (p00, p10, p01, p11) = (image.pixel(x0, y0), image.pixel(x1, y0), image.pixel(x0, y1), image.pixel(x1, y1));
+                    let mut c = [0u8; 4];
+                    for k in 0..4 {
+                        let top = p00[k] as f32 * (1.0 - tx) + p10[k] as f32 * tx;
+                        let bot = p01[k] as f32 * (1.0 - tx) + p11[k] as f32 * tx;
+                        c[k] = (top * (1.0 - ty) + bot * ty).round() as u8;
+                    }
+                    c
+                });
+            }
+            DisplayItem::Gradient {
+                area,
+                tile,
+                repeat_x,
+                repeat_y,
+                dir,
+                len,
+                stops,
+                repeating,
+            } => {
+                let (cx, cy) = (tile.w / 2.0, tile.h / 2.0);
+                let (first, last) = (stops.first().map_or(0.0, |s| s.1), stops.last().map_or(1.0, |s| s.1));
+                let period = last - first;
+                self.pattern(*area, *tile, *repeat_x, *repeat_y, |lx, ly| {
+                    let mut t = ((lx - cx) * dir[0] + (ly - cy) * dir[1]) / len + 0.5;
+                    if *repeating && period > 1e-4 {
+                        t = first + (t - first).rem_euclid(period);
+                    }
+                    gradient_color(stops, t)
+                });
+            }
             // drawn as a unit by `draw_list`
             DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => {}
+        }
+    }
+
+    /// Fill `area` with a tile pattern: `sample(lx, ly)` gives the color at tile-local coordinates;
+    /// pixels outside the tile along an axis that does not repeat stay untouched.
+    fn pattern(&mut self, area: Rect, tile: Rect, repeat_x: bool, repeat_y: bool, sample: impl Fn(f32, f32) -> [u8; 4]) {
+        if tile.w <= 0.0 || tile.h <= 0.0 {
+            return;
+        }
+        let (bx0, by0, bx1, by1) = self.bounds();
+        let mut x0 = (area.x.round() as i32).max(bx0);
+        let mut x1 = ((area.x + area.w).round() as i32).min(bx1);
+        let mut y0 = (area.y.round() as i32).max(by0);
+        let mut y1 = ((area.y + area.h).round() as i32).min(by1);
+        if !repeat_x {
+            x0 = x0.max(tile.x.round() as i32);
+            x1 = x1.min((tile.x + tile.w).round() as i32);
+        }
+        if !repeat_y {
+            y0 = y0.max(tile.y.round() as i32);
+            y1 = y1.min((tile.y + tile.h).round() as i32);
+        }
+        for y in y0..y1 {
+            let mut ly = y as f32 + 0.5 - tile.y;
+            if repeat_y {
+                ly = ly.rem_euclid(tile.h);
+            }
+            for x in x0..x1 {
+                let mut lx = x as f32 + 0.5 - tile.x;
+                if repeat_x {
+                    lx = lx.rem_euclid(tile.w);
+                }
+                let c = sample(lx, ly);
+                if c[3] == 255 {
+                    let i = ((y as usize - self.y0) * self.w + x as usize) * 4;
+                    self.px[i..i + 4].copy_from_slice(&c);
+                } else if c[3] > 0 {
+                    self.blend(
+                        x,
+                        y,
+                        Color {
+                            r: c[0],
+                            g: c[1],
+                            b: c[2],
+                            a: 255,
+                        },
+                        c[3],
+                    );
+                }
+            }
         }
     }
 
@@ -920,6 +1240,65 @@ mod tests {
         assert_eq!(px(5, 200), &[255, 255, 255]);
         assert_eq!(px(15, 265), &[255, 255, 255]);
         assert_eq!(&c.encode_png()[1..4], b"PNG");
+    }
+
+    #[test]
+    fn background_pattern_and_gradient() {
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect { x, y, w, h };
+        // 2x2 checker (red, green / blue, white) tiled at 2x2 px from (1, 1), repeat-x only
+        let img = Arc::new(Image {
+            width: 2,
+            height: 2,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255],
+        });
+        let bp = BgPaint {
+            spec: Arc::new(Background {
+                image: Some(BgImage::Url("x".into())),
+                repeat_x: true,
+                repeat_y: false,
+                pos_x: alnilam_css::LenPct::px(1.0),
+                pos_y: alnilam_css::LenPct::px(1.0),
+                size: BgSize::Auto,
+            }),
+            image: Some((img, 2.0, 2.0)),
+        };
+        let mut dl = Vec::new();
+        push_background(&mut dl, &r(0.0, 0.0, 8.0, 6.0), &[0.0; 4], &bp);
+        let mut c = Canvas::new(8, 6, Color::BLACK);
+        c.paint(&dl, None);
+        let px = |c: &Canvas, x: usize, y: usize| c.pixels[(y * c.width + x) * 4..(y * c.width + x) * 4 + 3].to_vec();
+        assert_eq!(px(&c, 1, 1), vec![255, 0, 0]);
+        assert_eq!(px(&c, 2, 1), vec![0, 255, 0]);
+        assert_eq!(px(&c, 3, 1), vec![255, 0, 0], "repeats along x");
+        assert_eq!(px(&c, 0, 1), vec![0, 255, 0], "repeats leftwards too");
+        assert_eq!(px(&c, 2, 2), vec![255, 255, 255]);
+        assert_eq!(px(&c, 1, 4), vec![0, 0, 0], "no repeat along y");
+        // gradient: to right, red → blue over a 100px box, with a 50% stop in between
+        let g = BgPaint {
+            spec: Arc::new(Background {
+                image: alnilam_css::parse_bg_image(&alnilam_css::Value::Func("linear-gradient(to right, red, lime 50%, blue)".into()), &|_| None),
+                ..Background::default()
+            }),
+            image: None,
+        };
+        let mut dl = Vec::new();
+        push_background(&mut dl, &r(0.0, 0.0, 100.0, 4.0), &[0.0; 4], &g);
+        let mut c = Canvas::new(100, 4, Color::WHITE);
+        c.paint(&dl, None);
+        let a = px(&c, 0, 2);
+        assert!(a[0] > 245 && a[2] < 10, "{a:?}");
+        let m = px(&c, 50, 2);
+        assert!(m[1] > 245 && m[0] < 10, "{m:?}");
+        let z = px(&c, 99, 2);
+        assert!(z[2] > 245 && z[0] < 10, "{z:?}");
+        assert_eq!(
+            resolve_stops(
+                &[(Color::BLACK, None), (Color::BLACK, None), (Color::BLACK, Some(alnilam_css::LenPct::px(20.0)))],
+                40.0
+            )[1]
+            .1,
+            0.25
+        );
     }
 
     #[test]

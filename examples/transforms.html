@@ -16,6 +16,10 @@ h1 { font-size: 24px; margin: 0 0 20px; }
 .mx { transform: matrix(0.9, 0.3, -0.4, 0.9, 10, 0); background: #1f9bb0; border-color: #0b4a55; }
 .combo { transform: translateX(10px) rotate(-30deg) scale(0.8); background: #d8437e; border-color: #6d1a3b; }
 .half { opacity: 0.6; transform: rotate(30deg); background: #444; border-color: #000; }
+.outer { width: 130px; height: 130px; background: #c9d6ee; border: 3px solid #5a6f96; transform: rotate(20deg);
+         display: flex; align-items: center; justify-content: center; }
+.inner { width: 70px; height: 70px; background: #e0533d; border: 3px solid #7a2114; transform: rotate(25deg);
+         color: #fff; font-weight: bold; display: flex; align-items: center; justify-content: center; }
 .banner { width: 420px; padding: 10px 16px; background: #1b2330; color: #ffd75e; font-size: 20px;
           transform: rotate(-3deg); margin-left: 40px; }
 </style></head>
@@ -32,6 +36,10 @@ h1 { font-size: 24px; margin: 0 0 20px; }
   <div class="cell"><div class="card sy">skewY</div><div class="label">skewY(15deg)</div></div>
   <div class="cell"><div class="card mx">matrix</div><div class="label">matrix(.9,.3,-.4,.9,10,0)</div></div>
   <div class="cell"><div class="card combo">combo</div><div class="label">translate rotate scale</div></div>
+</div>
+<div class="row">
+  <div class="cell"><div class="outer"><div class="inner">45°</div></div><div class="label">nested: rotate(20deg) ⊃ rotate(25deg)</div></div>
+  <div class="cell"><div class="outer" style="transform: rotate(-15deg)"><div class="inner" style="transform: skewX(20deg)">skew</div></div><div class="label">nested: rotate(-15deg) ⊃ skewX(20deg)</div></div>
 </div>
 <div class="banner">Rotated text stays crisp and antialiased</div>
 </body></html>

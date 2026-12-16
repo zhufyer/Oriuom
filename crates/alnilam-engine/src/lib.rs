@@ -27,7 +27,7 @@ pub use alnilam_dom::{Document, NodeId};
 pub use alnilam_layout::{ApproxMetrics, FontMetrics, Fragment, IntrinsicSizes};
 use alnilam_net::{encoding_rs, BodySink};
 pub use alnilam_net::{Client, Response, Url};
-pub use alnilam_paint::{Canvas, DisplayItem, FontSet, Image, ImageMap};
+pub use alnilam_paint::{BgMap, BgPaint, Canvas, DisplayItem, FontSet, Image, ImageMap};
 use alnilam_style::{style_text, StyleEngine, StyleMap};
 
 pub const ENGINE_NAME: &str = "Alnilam";
@@ -162,7 +162,11 @@ fn preload_scan(html: &str, viewport_width: f32) -> Discovered {
                             d.images.push(s);
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(u) = attr("style").as_deref().and_then(inline_bg_url).filter(|s| !s.starts_with("data:")) {
+                            d.images.push(u);
+                        }
+                    }
                 }
             }
             alnilam_html::Token::EndTag { name } if name == "template" => in_template = (in_template - 1).max(0),
@@ -170,6 +174,38 @@ fn preload_scan(html: &str, viewport_width: f32) -> Discovered {
         }
     }
     d
+}
+
+/// The `url()` of a background image in an inline `style` attribute (found without a full parse).
+fn inline_bg_url(style: &str) -> Option<String> {
+    let lower = style.to_ascii_lowercase();
+    let at = lower.find("background")?;
+    let open = at + lower[at..].find("url(")?;
+    let close = open + style[open..].find(')')?;
+    alnilam_css::css_url(&style[open..=close]).map(str::to_owned)
+}
+
+/// Resolve the `url()`s of background images in `sheet` against the sheet's own URL, so the
+/// loader can later resolve every image URL against the document alone.
+fn absolutize_bg_urls(sheet: &mut Stylesheet, base: &Url) {
+    for r in &mut sheet.rules {
+        for d in &mut r.declarations {
+            if d.name != "background-image" {
+                continue;
+            }
+            for v in &mut d.value {
+                if let alnilam_css::Value::Func(f) = v {
+                    let abs = match alnilam_css::css_url(f) {
+                        Some(u) if !u.starts_with("data:") => base.join(u).ok(),
+                        _ => None,
+                    };
+                    if let Some(abs) = abs {
+                        *f = format!("url(\"{abs}\")");
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn is_stylesheet_link(rel: Option<&str>) -> bool {
@@ -286,14 +322,18 @@ impl<'q> Streamer<'q> {
                         *base = u.join(h).ok();
                     }
                 }
-                "link" | "img" if *load_resources => {
+                _ if *load_resources => {
                     let (kind, href) = if name == "link" {
                         if !is_stylesheet_link(attr("rel")) {
                             return;
                         }
                         (Kind::Css, attr("href").map(str::to_owned))
-                    } else {
+                    } else if name == "img" {
                         (Kind::Image, img_source(attr("srcset"), attr("sizes"), attr("src"), *viewport_width))
+                    } else if let Some(u) = attr("style").and_then(inline_bg_url) {
+                        (Kind::Image, Some(u))
+                    } else {
+                        return;
                     };
                     let Some(href) = href.filter(|h| !h.is_empty() && !h.starts_with("data:")) else {
                         return;
@@ -752,6 +792,12 @@ impl Engine {
         alnilam_style::fill_generated_content(&mut dom, &styles);
         t.style = s.elapsed();
 
+        // --- background images: fetched (or taken from the preload / stream cache) and decoded in parallel
+        let s = Instant::now();
+        let (backgrounds, bg_net) = self.load_backgrounds(&dom, &styles, base.as_ref(), &mut fetched, &mut stats);
+        t.images += s.elapsed().saturating_sub(bg_net);
+        t.net_resources += bg_net;
+
         // --- layout
         let s = Instant::now();
         let fm: &dyn FontMetrics = match &self.fonts {
@@ -767,7 +813,7 @@ impl Engine {
         t.layout = s.elapsed();
 
         let s = Instant::now();
-        let display_list = alnilam_paint::build_display_list_with_images(&lr.fragments, &images);
+        let display_list = alnilam_paint::build_display_list_full(&lr.fragments, &images, &backgrounds);
         t.display_list = s.elapsed();
 
         Page {
@@ -780,6 +826,89 @@ impl Engine {
             timings: t,
             stats,
         }
+    }
+
+    /// Background layers of rendered elements, with their `url()` images fetched and decoded.
+    /// Returns the map and the time spent waiting on the network.
+    fn load_backgrounds(&self, dom: &Document, styles: &StyleMap, base: Option<&Url>, fetched: &mut Fetched, stats: &mut LoadStats) -> (BgMap, Duration) {
+        let mut out = BgMap::new();
+        // element → image key (absolute URL, or the source text for data:/local images)
+        let mut wants: Vec<(NodeId, Arc<alnilam_css::Background>, Option<String>)> = Vec::new();
+        let mut sources: HashMap<String, Option<Url>> = HashMap::new();
+        for i in 0..dom.nodes.len() {
+            let id = NodeId(i as u32);
+            let Some(st) = styles.get(id) else { continue };
+            let Some(bg) = st.bg.as_ref().filter(|_| st.paints()) else { continue };
+            match &bg.image {
+                Some(alnilam_css::BgImage::Url(u)) => {
+                    let abs = if u.starts_with("data:") { None } else { base.and_then(|b| b.join(u).ok()) };
+                    let key = abs.as_ref().map_or_else(|| u.clone(), |a| a.to_string());
+                    sources.entry(key.clone()).or_insert(abs);
+                    wants.push((id, Arc::clone(bg), Some(key)));
+                }
+                Some(alnilam_css::BgImage::Linear(_)) => wants.push((id, Arc::clone(bg), None)),
+                None => {}
+            }
+        }
+        if wants.is_empty() {
+            return (out, Duration::ZERO);
+        }
+        stats.images_found += sources.len();
+        let mut missing: Vec<Url> = sources
+            .values()
+            .flatten()
+            .filter(|u| self.load_resources && !fetched.contains_key(u.as_str()))
+            .cloned()
+            .collect();
+        let net_s = Instant::now();
+        if !missing.is_empty() {
+            missing.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            stats.late_fetches += missing.len();
+            fetched.extend(self.fetch_all(&missing, 8));
+        }
+        let net = net_s.elapsed();
+        let mut inputs: Vec<(String, Vec<u8>)> = Vec::new();
+        for (key, url) in &sources {
+            let bytes = match url {
+                Some(u) => match fetched.get(u.as_str()) {
+                    Some(r) if r.is_success() => Some(r.body.clone()),
+                    Some(r) => {
+                        stats.errors.push(format!("background {u}: HTTP {}", r.status));
+                        None
+                    }
+                    None => None,
+                },
+                None if key.starts_with("data:") => alnilam_image::data_url_bytes(key),
+                None => fetch_local(key, self.base_dir.as_deref()),
+            };
+            if let Some(b) = bytes {
+                stats.image_bytes += b.len();
+                inputs.push((key.clone(), b));
+            }
+        }
+        let mut decoded: HashMap<String, (Arc<Image>, f32, f32)> = HashMap::new();
+        for (key, r) in alnilam_image::decode_batch(inputs) {
+            match r {
+                Ok(d) => {
+                    decoded.insert(key, (Arc::new(d.image), d.intrinsic.0, d.intrinsic.1));
+                }
+                Err(e) => stats
+                    .errors
+                    .push(format!("background {}: {e:?}", if key.starts_with("data:") { "data:" } else { &key })),
+            }
+        }
+        stats.images_loaded += decoded.len();
+        for (id, spec, key) in wants {
+            let image = match key {
+                Some(k) => match decoded.get(&k) {
+                    Some(d) => Some(d.clone()),
+                    None => continue,
+                },
+                None => None,
+            };
+            out.insert(id, BgPaint { spec, image });
+        }
+        (out, net)
     }
 
     fn get_cached(&self, url: &Url, fetched: &mut Fetched) -> Option<Arc<Response>> {
@@ -831,6 +960,9 @@ impl Engine {
                 let m = merge_media(media.clone(), m);
                 self.push_with_imports(child, Some(&r.url), m, depth + 1, out, fetched, stats, css_net);
             }
+        }
+        if let Some(b) = base {
+            absolutize_bg_urls(&mut sheet, b);
         }
         if let Some(m) = media {
             for r in &mut sheet.rules {
@@ -929,6 +1061,39 @@ fn fetch_local(src: &str, base: Option<&Path>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_images_from_inline_and_sheet() {
+        // 1x1 blue PNG as background-image (data: URL), and a gradient through the shorthand
+        let png = alnilam_paint::encode_png(1, 1, &[0, 0, 255, 255]);
+        let b64 = alnilam_net::base64_encode(&png);
+        let e = Engine::headless(100.0);
+        let mut p = e.load(&format!(
+            "<style>.g{{background:linear-gradient(red,red) no-repeat 0 0 / 10px 5px}}</style>\
+             <body style='margin:0'><div style=\"height:20px;background:url('data:image/png;base64,{b64}') repeat-x\"></div>\
+             <div class=g style='height:20px'></div>"
+        ));
+        assert!(p.display_list.iter().any(|d| matches!(d, DisplayItem::Pattern { .. })));
+        assert!(p
+            .display_list
+            .iter()
+            .any(|d| matches!(d, DisplayItem::Gradient { tile, .. } if tile.w == 10.0 && tile.h == 5.0)));
+        let c = e.raster(&mut p, 100);
+        let at = |x: usize, y: usize| c.pixels[(y * 100 + x) * 4..(y * 100 + x) * 4 + 3].to_vec();
+        assert_eq!(at(50, 0), vec![0, 0, 255], "repeat-x: the 1x1 image fills the first row");
+        assert_eq!(at(50, 10), vec![255, 255, 255], "…and only that row");
+        assert_eq!(at(3, 22), vec![255, 0, 0], "gradient tile");
+        assert_eq!(at(30, 22), vec![255, 255, 255], "no-repeat");
+        // stylesheet URLs resolve against the sheet, inline ones are found by the preload scanner
+        let mut sheet = parse_stylesheet(".a{background:url(../i/x.png)}");
+        absolutize_bg_urls(&mut sheet, &Url::parse("https://h.test/css/s.css").expect("url"));
+        assert!(sheet.rules[0]
+            .declarations
+            .iter()
+            .any(|d| matches!(&d.value[0], alnilam_css::Value::Func(f) if f.contains("https://h.test/i/x.png"))));
+        let d = preload_scan("<div style=\"color:red; background-image: url( 'bg.png' )\"></div>", 100.0);
+        assert_eq!(d.images, vec!["bg.png".to_owned()]);
+    }
 
     #[test]
     fn images_decoded_and_drawn() {
