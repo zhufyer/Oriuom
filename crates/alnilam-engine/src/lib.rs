@@ -305,9 +305,26 @@ impl Engine {
         // --- images: fetch what the scanner missed, then decode in parallel
         let s = Instant::now();
         let mut img_nodes: Vec<(NodeId, String)> = Vec::new();
+        let mut inputs: Vec<(NodeId, Vec<u8>)> = Vec::new();
         for i in 0..dom.nodes.len() {
             let id = NodeId(i as u32);
-            let Some(src) = dom.element(id).filter(|e| e.name == "img").and_then(|e| e.attr("src")) else {
+            let Some(e) = dom.element(id) else { continue };
+            if e.name == "svg" {
+                // inline <svg>: serialize the outermost one and rasterize it like an image
+                if !has_ancestor(&dom, id, "svg") {
+                    stats.images_found += 1;
+                    inputs.push((id, svg_markup(&dom, id).into_bytes()));
+                }
+                continue;
+            }
+            if e.name != "img" {
+                continue;
+            }
+            let picked = e.attr("srcset").and_then(|set| {
+                let slot = alnilam_image::resolve_sizes(e.attr("sizes").unwrap_or(""), self.viewport_width);
+                alnilam_image::pick_srcset(set, slot, 1.0)
+            });
+            let Some(src) = picked.or_else(|| e.attr("src").map(str::to_owned)) else {
                 continue;
             };
             let src = src.trim();
@@ -317,7 +334,6 @@ impl Engine {
             stats.images_found += 1;
             img_nodes.push((id, src.to_owned()));
         }
-        let mut inputs: Vec<(NodeId, Vec<u8>)> = Vec::new();
         let mut missing: Vec<Url> = Vec::new();
         let mut resolved: Vec<(NodeId, Option<Url>, String)> = Vec::new();
         for (id, src) in img_nodes {
@@ -370,10 +386,12 @@ impl Engine {
             }
         }
         let mut images = ImageMap::new();
+        let mut intrinsic = IntrinsicSizes::new();
         for (id, r) in alnilam_image::decode_batch(inputs) {
             match r {
-                Ok(img) => {
-                    images.insert(id, Arc::new(img));
+                Ok(d) => {
+                    intrinsic.insert(id, d.intrinsic);
+                    images.insert(id, Arc::new(d.image));
                 }
                 Err(e) => stats
                     .errors
@@ -381,7 +399,6 @@ impl Engine {
             }
         }
         stats.images_loaded = images.len();
-        let intrinsic: IntrinsicSizes = images.iter().map(|(&id, img)| (id, (img.width as f32, img.height as f32))).collect();
         t.images = s.elapsed().saturating_sub(img_net);
         t.net_resources += img_net;
 
@@ -628,5 +645,123 @@ mod tests {
         assert_eq!(p.stats.stylesheets, 2, "print sheet skipped");
         assert_eq!(p.images.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn has_ancestor(dom: &Document, id: NodeId, tag: &str) -> bool {
+    let mut cur = dom.get(id).parent;
+    while let Some(p) = cur {
+        if dom.tag(p) == Some(tag) {
+            return true;
+        }
+        cur = dom.get(p).parent;
+    }
+    false
+}
+
+/// SVG names the HTML parser lower-cased, restored to their case-sensitive SVG spelling.
+const SVG_CASE: &[&str] = &[
+    "viewBox",
+    "preserveAspectRatio",
+    "gradientUnits",
+    "gradientTransform",
+    "patternUnits",
+    "patternContentUnits",
+    "patternTransform",
+    "clipPathUnits",
+    "maskUnits",
+    "maskContentUnits",
+    "stdDeviation",
+    "markerWidth",
+    "markerHeight",
+    "refX",
+    "refY",
+    "linearGradient",
+    "radialGradient",
+    "clipPath",
+    "textPath",
+    "foreignObject",
+    "feGaussianBlur",
+    "feOffset",
+    "feBlend",
+    "feFlood",
+    "feComposite",
+    "feColorMatrix",
+    "feMerge",
+    "feMergeNode",
+];
+
+fn svg_case(name: &str) -> &str {
+    SVG_CASE.iter().find(|c| c.eq_ignore_ascii_case(name)).copied().unwrap_or(name)
+}
+
+fn xml_escape(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// Serialize an inline `<svg>` subtree back to standalone XML for the SVG rasterizer.
+pub fn svg_markup(dom: &Document, root: NodeId) -> String {
+    fn walk(dom: &Document, n: NodeId, root: bool, out: &mut String) {
+        match &dom.get(n).data {
+            alnilam_dom::NodeData::Element(e) => {
+                let name = svg_case(&e.name);
+                out.push('<');
+                out.push_str(name);
+                if root && e.attr("xmlns").is_none() {
+                    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                }
+                for (k, v) in &e.attrs {
+                    // namespaced attributes: keep xlink:href as plain href, drop the rest
+                    let k = match k.as_str() {
+                        "xlink:href" => "href",
+                        k if k.contains(':') => continue,
+                        k => svg_case(k),
+                    };
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    xml_escape(v, out);
+                    out.push('"');
+                }
+                out.push('>');
+                for &c in &dom.get(n).children {
+                    walk(dom, c, false, out);
+                }
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+            }
+            alnilam_dom::NodeData::Text(t) => xml_escape(t, out),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    walk(dom, root, true, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+
+    #[test]
+    fn inline_svg_round_trips_with_svg_casing() {
+        let dom = Document::parse(r#"<p><svg viewBox="0 0 10 10" width="10" height="10"><linearGradient id="g"/><path d="M0 0h10v10z" fill="red"/></svg></p>"#);
+        let svg = dom.find("svg").expect("svg element");
+        let xml = svg_markup(&dom, svg);
+        assert!(xml.contains("viewBox=\"0 0 10 10\""), "{xml}");
+        assert!(xml.contains("<linearGradient id=\"g\"></linearGradient>"), "{xml}");
+        assert!(xml.contains("xmlns=\"http://www.w3.org/2000/svg\""), "{xml}");
+        let d = alnilam_image::decode_sized(xml.as_bytes()).expect("rasterizes");
+        assert_eq!(d.intrinsic, (10.0, 10.0));
+        assert_eq!(d.image.pixel(18, 4), [255, 0, 0, 255]);
     }
 }

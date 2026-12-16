@@ -1,6 +1,6 @@
 [package]
 name = "alnilam-image"
-description = "Image decoding (PNG, JPEG) to RGBA8, parallel batch decode"
+description = "Image decoding (PNG, JPEG, WebP, SVG) to RGBA8, parallel batch decode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,3 +12,5 @@ authors.workspace = true
 png = "0.18"
 jpeg-decoder = { version = "0.3", default-features = false }
 rayon = "1.10"
+resvg = { version = "0.45", default-features = false }
+image-webp = "0.2"

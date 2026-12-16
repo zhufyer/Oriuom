@@ -23,7 +23,7 @@ Fetched by Cargo at build time (see `Cargo.lock` for exact versions). All are un
 permissive licenses (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 or similar),
 including: `rustls`, `ring`, `webpki-roots` (CDLA-Permissive-2.0 / MPL-2.0 data),
 `url`, `encoding_rs`, `flate2`, `miniz_oxide`, `brotli-decompressor`, `png`,
-`jpeg-decoder`, `fontdue`, `rustybuzz`, `unicode-bidi`, `rayon`, `serde_json`.
+`jpeg-decoder`, `image-webp`, `resvg`, `usvg`, `tiny-skia`, `fontdue`, `rustybuzz`, `unicode-bidi`, `rayon`, `serde_json`.
 Each crate's license is included in its source package on crates.io. To produce a
 full list, run e.g. `cargo install cargo-about && cargo about generate about.hbs`
 or `cargo tree --format "{p} {l}"`.

@@ -17,7 +17,7 @@ use alnilam_dom::{Document, ElementData, NodeData, NodeId};
 pub const UA_CSS: &str = r#"
 html, address, blockquote, body, div, dl, dd, dt, fieldset, form, h1, h2, h3, h4, h5, h6, header, footer, nav,
 main, section, article, aside, hr, ol, ul, p, pre, figure, figcaption, details, summary, legend, center, hgroup, search { display: block }
-head, script, style, title, meta, link, base, template, area, datalist, param, rp, svg, math, [hidden], input[type=hidden] { display: none }
+head, script, style, title, meta, link, base, template, area, datalist, param, rp, math, [hidden], input[type=hidden] { display: none }
 li { display: list-item }
 table { display: table; border-spacing: 2px; box-sizing: border-box }
 caption { display: table-caption; text-align: center }

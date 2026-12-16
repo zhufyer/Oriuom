@@ -433,7 +433,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn is_img(&self, n: NodeId) -> bool {
-        self.doc.tag(n) == Some("img")
+        matches!(self.doc.tag(n), Some("img" | "svg"))
     }
 
     /// Does this box establish a new block formatting context (margins do not collapse through it)?
@@ -1173,7 +1173,7 @@ impl<'a> Ctx<'a> {
                 self.push_item(col, n, ItemKind::Break, st, false);
                 col.pending_space = false;
             }
-            NodeData::Element(e) if st.display.is_block_level() && e.name != "img" => {
+            NodeData::Element(e) if st.display.is_block_level() && e.name != "img" && e.name != "svg" => {
                 // block inside inline content: its own line, full available width
                 self.push_item(col, n, ItemKind::Break, st, false);
                 let saved = std::mem::take(&mut self.out);
@@ -1185,7 +1185,7 @@ impl<'a> Ctx<'a> {
                 self.push_item(col, n, ItemKind::Break, st, false);
                 col.pending_space = false;
             }
-            NodeData::Element(e) if st.display.is_atomic_inline() || e.name == "img" => {
+            NodeData::Element(e) if st.display.is_atomic_inline() || e.name == "img" || e.name == "svg" => {
                 let (frags, w, h) = self.atomic(n, avail_w);
                 let sb = col.pending_space;
                 self.push_item(col, n, ItemKind::Atomic { frags, w, h }, st, sb);
