@@ -31,16 +31,16 @@ Avoid superlatives we can't measure.
 
 | File | Use |
 |---|---|
-| [`alnilam-mark.svg`](alnilam-mark.svg) | Alnilam star with its two belt companions (Alnitak, Mintaka), transparent background. **Use on dark backgrounds.** |
-| [`alnilam-icon.svg`](alnilam-icon.svg) | Alnilam star on a Night Navy rounded square, for light backgrounds, avatars and icons. |
-| [`oriuom-mark.svg`](oriuom-mark.svg) | Oriuom app icon: three aligned stars (Orion's belt) inside an orbit ring. The belt also stands for the three-stage pipeline Parse → Layout → Paint. |
-| [`alnilam-lockup.svg`](alnilam-lockup.svg), [`oriuom-lockup.svg`](oriuom-lockup.svg) | Mark + wordmark, horizontal. |
-| [`png/`](png/) | PNG exports: marks and icons at 64/256/512 px, lockups at 1440 px wide, `favicon-32.png`. |
+| [`alnilam-mark.svg`](alnilam-mark.svg) | Alnilam mark: a razor-sharp blade-built letter A with an arrowhead apex and a slashing diagonal cut — speed, precision, power. Transparent background; **use on dark backgrounds.** |
+| [`alnilam-icon.svg`](alnilam-icon.svg) | Same A mark, frameless and transparent — raw icon for avatars, favicons and app use. |
+| [`oriuom-mark.svg`](oriuom-mark.svg) | Oriuom mark: a bold letter O sliced by one clean diagonal blade-cut with lightning spike tips. The cut stands for speed and the three-stage pipeline Parse → Layout → Paint. |
+| [`alnilam-lockup.svg`](alnilam-lockup.svg), [`oriuom-lockup.svg`](oriuom-lockup.svg) | Mark + wordmark, horizontal, on Night Navy. |
+| [`png/`](png/) | PNG exports: marks and icons at 64/256/512 px (transparent), lockups at 1440 px wide, `favicon-32.png`. |
 
-Rules: keep clear space of at least ¼ of the mark's width on every side; never
-recolor the star in anything other than Star White / Alnilam Glow; don't stretch,
-rotate or add drop shadows; minimum size 24 px (mark), 120 px wide (lockup).
-The belt always runs **bottom-left to top-right**.
+Rules: keep clear space of at least ¼ of the mark's width on every side; the
+gradient fills are part of the mark — don't recolor, don't stretch, rotate or add
+drop shadows; minimum size 24 px (mark), 120 px wide (lockup).
+The diagonal cut always runs **bottom-left to top-right**.
 
 ## 4. Color palette
 

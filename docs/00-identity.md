@@ -56,8 +56,8 @@
 - لاتین: **Inter**؛ کد و اعداد: **JetBrains Mono**.
 
 ### نماد
-- **Alnilam:** ستاره‌ی چهارپر درخشان با دو ستاره‌ی همراه کمربند (النیطق و منتقه) — `brand/alnilam-mark.svg`.
-- **Oriuom:** سه ستاره‌ی هم‌راستا (کمربند اوریون) داخل یک مدار — نماد پایپ‌لاین سه‌مرحله‌ای Parse → Layout → Paint — `brand/oriuom-mark.svg`.
+- **Alnilam:** حرف A تیغه‌ای با رأس فلش‌مانند و برش مورب — سرعت، دقت، قدرت — `brand/alnilam-mark.svg`.
+- **Oriuom:** حرف O بولد با یک برش صاعقه‌ای مورب — نماد سرعت و پایپ‌لاین سه‌مرحله‌ای Parse → Layout → Paint — `brand/oriuom-mark.svg`.
 
 ## چیزی که Oriuom نیست
 - یک fork از Chromium یا WebKit نیست.
