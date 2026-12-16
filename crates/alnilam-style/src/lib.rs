@@ -296,6 +296,8 @@ pub struct ComputedStyle {
     pub position: Position,
     /// top, right, bottom, left
     pub inset: [Option<Dim>; 4],
+    /// `z-index` (None = auto)
+    pub z_index: Option<i32>,
     pub float: Float,
     pub visible: bool,
     /// `opacity: 0` on this element or an ancestor.
@@ -354,6 +356,7 @@ impl ComputedStyle {
             box_sizing_border: false,
             position: Position::Static,
             inset: [None; 4],
+            z_index: None,
             float: Float::None,
             visible: true,
             transparent: false,
@@ -1079,6 +1082,7 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             "min-width" => s.min_width = None,
             "float" => s.float = Float::None,
             "position" => s.position = Position::Static,
+            "z-index" => s.z_index = None,
             _ => {}
         }
         return;
@@ -1244,6 +1248,13 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
                 "sticky" | "-webkit-sticky" => Position::Sticky,
                 "static" => Position::Static,
                 _ => s.position,
+            }
+        }
+        "z-index" => {
+            s.z_index = match v {
+                Value::Number(z) if z.fract() == 0.0 => Some(*z as i32),
+                Value::Keyword(k) if k == "auto" => None,
+                _ => s.z_index,
             }
         }
         "top" | "right" | "bottom" | "left" => {

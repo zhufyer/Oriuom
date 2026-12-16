@@ -138,6 +138,12 @@ pub enum Fragment {
         rect: Rect,
     },
     ClipEnd,
+    /// Internal stacking marker: the `Box` just before it and everything up to the matching
+    /// `LayerEnd` form a positioned layer painted in `z` order. Never present in a [`LayoutResult`].
+    LayerStart {
+        z: i32,
+    },
+    LayerEnd,
 }
 
 impl Fragment {
@@ -151,9 +157,79 @@ impl Fragment {
                 *x += dx;
                 *y += dy;
             }
-            Fragment::ClipEnd => {}
+            Fragment::ClipEnd | Fragment::LayerStart { .. } | Fragment::LayerEnd => {}
         }
     }
+}
+
+/// Reorder fragments into paint order (CSS 2.1 Appendix E, simplified): inside each positioned
+/// layer or clip, child layers with negative `z-index` paint right after its background, the rest
+/// after its in-flow content, ordered by `z-index` then tree order. Strips the layer markers.
+fn stack_layers(frags: Vec<Fragment>) -> Vec<Fragment> {
+    if !frags.iter().any(|f| matches!(f, Fragment::LayerStart { .. })) {
+        return frags;
+    }
+    type Layer = (i32, usize, Vec<Fragment>);
+    fn finish(mut own: Vec<Fragment>, mut layers: Vec<Layer>) -> Vec<Fragment> {
+        if layers.is_empty() {
+            return own;
+        }
+        layers.sort_by_key(|l| (l.0, l.1));
+        let split = layers.partition_point(|l| l.0 < 0);
+        let pos = layers.split_off(split);
+        let at = own.len().min(1);
+        let neg: Vec<Fragment> = layers.into_iter().flat_map(|l| l.2).collect();
+        own.splice(at..at, neg);
+        own.extend(pos.into_iter().flat_map(|l| l.2));
+        own
+    }
+    fn group(it: &mut std::vec::IntoIter<Fragment>, own: Vec<Fragment>, seq: &mut usize) -> Vec<Fragment> {
+        let mut own = own;
+        let mut layers: Vec<Layer> = Vec::new();
+        while let Some(f) = it.next() {
+            match f {
+                Fragment::LayerStart { z } => {
+                    let head: Vec<Fragment> = own.pop().into_iter().collect();
+                    let inner = group(it, head, seq);
+                    *seq += 1;
+                    layers.push((z, *seq, inner));
+                }
+                Fragment::LayerEnd => return finish(own, layers),
+                Fragment::ClipStart { .. } => {
+                    let inner = group(it, vec![f], seq);
+                    own.extend(inner);
+                }
+                Fragment::ClipEnd => {
+                    let mut v = finish(own, layers);
+                    v.push(Fragment::ClipEnd);
+                    return v;
+                }
+                f => own.push(f),
+            }
+        }
+        finish(own, layers)
+    }
+    let mut seq = 0;
+    let mut it = frags.into_iter();
+    let mut out = Vec::new();
+    // top level: unbalanced ends (should not happen) simply continue
+    loop {
+        out.extend(group(&mut it, Vec::new(), &mut seq));
+        if it.len() == 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// An absolutely positioned box waiting for its containing block to be laid out.
+struct AbsEntry {
+    node: NodeId,
+    static_x: f32,
+    static_y: f32,
+    static_w: f32,
+    /// isolation depth (see `Ctx::iso`) it was queued at
+    level: u32,
 }
 
 /// Intrinsic (natural) sizes of decoded images, by `<img>` node.
@@ -176,6 +252,8 @@ pub fn layout_with_images(doc: &Document, styles: &StyleMap, viewport_w: f32, fm
         images,
         out: Vec::with_capacity(doc.nodes.len()),
         abs_queue: Vec::new(),
+        pending_abs: Vec::new(),
+        iso: 0,
         max_bottom: 0.0,
         item_pool: Vec::new(),
         scratch: Scratch::default(),
@@ -186,8 +264,20 @@ pub fn layout_with_images(doc: &Document, styles: &StyleMap, viewport_w: f32, fm
     let mt = styles.get(html).map(|s| nz(s.margin[0])).unwrap_or(0.0);
     let r = cx.block(html, 0.0, mt, viewport_w, None, true);
     let flow = mt + r.border_h + r.bottom.value();
+    // anything left (e.g. no <html> element) uses the initial containing block
+    let icb = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: viewport_w,
+        h: flow,
+    };
+    cx.flush_abs_queue();
+    let rest: Vec<AbsEntry> = std::mem::take(&mut cx.pending_abs);
+    for e in rest {
+        cx.abs_box(e.node, icb, e.static_x, e.static_y, e.static_w);
+    }
     LayoutResult {
-        fragments: cx.out,
+        fragments: stack_layers(cx.out),
         content_height: flow.max(cx.max_bottom),
     }
 }
@@ -242,6 +332,11 @@ struct Ctx<'a> {
     out: Vec<Fragment>,
     /// Out-of-flow boxes met inside inline content: (node, containing x, static y, containing width).
     abs_queue: Vec<(NodeId, f32, f32, f32)>,
+    /// Absolute boxes whose static position is known, waiting for their containing block.
+    pending_abs: Vec<AbsEntry>,
+    /// Depth of nested "lay out into a scratch fragment list" sections (atomics, floats):
+    /// coordinates inside one are relative until the caller moves them.
+    iso: u32,
     /// Lowest edge of out-of-flow content (extends the page height).
     max_bottom: f32,
     /// Reused item buffer for inline formatting contexts (avoids one growing allocation per paragraph).
@@ -640,6 +735,11 @@ impl<'a> Ctx<'a> {
 
         let frag_index = self.out.len();
         self.out.push(self.box_fragment(n, s));
+        let positioned = s.position != Position::Static;
+        let is_root = frag_index == 0 && self.iso == 0 || self.doc.tag(n) == Some("html");
+        if positioned && !is_root {
+            self.out.push(Fragment::LayerStart { z: s.z_index.unwrap_or(0) });
+        }
         // a BFC root contains its floats and is not affected by outside ones
         let saved_floats = if bfc_root {
             Some((std::mem::take(&mut self.floats), std::mem::take(&mut self.float_frags)))
@@ -714,7 +814,7 @@ impl<'a> Ctx<'a> {
                 };
                 if cs.out_of_flow() && !matches!(doc.get(c).data, NodeData::Text(_)) {
                     let static_y = cursor + pending.value();
-                    self.abs_box(c, content_x, static_y, content_w, content_y);
+                    self.abs_queue.push((c, content_x, static_y, content_w));
                     i += 1;
                     continue;
                 }
@@ -790,6 +890,16 @@ impl<'a> Ctx<'a> {
         if let Fragment::Box { border_box, .. } = &mut self.out[frag_index] {
             *border_box = rect;
         }
+        if positioned || is_root {
+            // this box is the containing block of absolutely positioned descendants: its padding box
+            let pad = Rect {
+                x: bx + bw[3],
+                y: y + bw[0],
+                w: (border_w - bw[1] - bw[3]).max(0.0),
+                h: (border_h - bw[0] - bw[2]).max(0.0),
+            };
+            self.layout_abs_for(n, is_root, pad);
+        }
         if let Some(ci) = clip_index {
             self.out[ci] = Fragment::ClipStart {
                 rect: Rect {
@@ -813,6 +923,9 @@ impl<'a> Ctx<'a> {
             if s.position == Position::Relative {
                 self.translate_from(frag_index, dx, dy);
             }
+        }
+        if positioned && !is_root {
+            self.out.push(Fragment::LayerEnd);
         }
         BlockOut { border_h, bottom }
     }
@@ -863,7 +976,11 @@ impl<'a> Ctx<'a> {
         }
         // lay out at the origin to learn the size
         let saved = std::mem::take(&mut self.out);
+        self.iso += 1;
         let r = self.block(n, 0.0, mt, cw, None, true);
+        self.flush_abs_queue();
+        self.flush_isolated();
+        self.iso -= 1;
         let frags = std::mem::replace(&mut self.out, saved);
         let (bx0, bw) = match frags.first() {
             Some(Fragment::Box { border_box, .. }) => (border_box.x, border_box.w),
@@ -920,15 +1037,48 @@ impl<'a> Ctx<'a> {
         k
     }
 
-    /// Lay out an absolutely positioned box near its static position.
-    /// The containing block is approximated by the parent's content box.
-    fn abs_box(&mut self, n: NodeId, cb_x: f32, static_y: f32, cb_w: f32, cb_top: f32) {
+    /// Nearest ancestor that is the containing block of absolutely positioned `n`
+    /// (`None` = the initial containing block).
+    fn containing_block(&self, n: NodeId) -> Option<NodeId> {
+        if self.style(n).is_some_and(|s| s.position == Position::Fixed) {
+            return None;
+        }
+        let mut cur = self.doc.get(n).parent;
+        while let Some(p) = cur {
+            if self.style(p).is_some_and(|s| s.position != Position::Static) {
+                return Some(p);
+            }
+            cur = self.doc.get(p).parent;
+        }
+        None
+    }
+
+    /// Lay out queued absolute boxes whose containing block is `n` (all remaining ones at the root).
+    fn layout_abs_for(&mut self, n: NodeId, is_root: bool, cb: Rect) {
+        self.flush_abs_queue();
+        if self.pending_abs.is_empty() {
+            return;
+        }
+        let level = self.iso;
+        let (mine, rest): (Vec<AbsEntry>, Vec<AbsEntry>) = std::mem::take(&mut self.pending_abs)
+            .into_iter()
+            .partition(|e| e.level == level && (is_root || self.containing_block(e.node) == Some(n)));
+        self.pending_abs = rest;
+        for e in mine {
+            self.abs_box(e.node, cb, e.static_x, e.static_y, e.static_w);
+        }
+    }
+
+    /// Lay out an absolutely positioned box against its containing block `cb` (padding box),
+    /// falling back to its static position for auto insets.
+    fn abs_box(&mut self, n: NodeId, cb: Rect, static_x: f32, static_y: f32, static_w: f32) {
         let Some(s) = self.style(n) else { return };
         if s.display == Display::None {
             return;
         }
         let extra = s.h_extra();
-        let (ml, mr, mt) = (nz(s.margin[3]), nz(s.margin[1]), nz(s.margin[0]));
+        let (ml, mr, mt, mb) = (nz(s.margin[3]), nz(s.margin[1]), nz(s.margin[0]), nz(s.margin[2]));
+        let cb_w = cb.w;
         let w = match (s.inset[3], s.inset[1], Self::spec_content_w(s, cb_w)) {
             (_, _, Some(w)) => w + extra,
             (Some(l), Some(r), None) => (cb_w - l.resolve(cb_w) - r.resolve(cb_w) - ml - mr).max(0.0),
@@ -942,22 +1092,54 @@ impl<'a> Ctx<'a> {
         };
         let w = Self::clamp_w(s, w - extra, cb_w) + extra;
         let x = match (s.inset[3], s.inset[1]) {
-            (Some(l), _) => cb_x + l.resolve(cb_w) + ml,
-            (None, Some(r)) => cb_x + cb_w - r.resolve(cb_w) - mr - w,
-            _ if s.direction == Direction::Rtl => cb_x + cb_w - mr - w,
-            _ => cb_x + ml,
+            (Some(l), _) => cb.x + l.resolve(cb_w) + ml,
+            (None, Some(r)) => cb.x + cb_w - r.resolve(cb_w) - mr - w,
+            _ if s.direction == Direction::Rtl => static_x + static_w - mr - w,
+            _ => static_x + ml,
         };
-        let y = match s.inset[0].and_then(|d| d.px()) {
-            Some(t) => cb_top + t + mt,
+        let y = match s.inset[0] {
+            Some(t) => cb.y + t.resolve(cb.h) + mt,
             None => static_y + mt,
         };
+        let start = self.out.len();
         let r = self.block(n, x, y, w, Some(w), true);
-        self.max_bottom = self.max_bottom.max(y + r.border_h);
+        let mut bottom = y + r.border_h;
+        if let (None, Some(b)) = (s.inset[0], s.inset[2]) {
+            let target = cb.y + cb.h - b.resolve(cb.h) - mb - r.border_h;
+            self.translate_from(start, 0.0, target - y);
+            bottom = target + r.border_h;
+        }
+        self.max_bottom = self.max_bottom.max(bottom);
     }
 
+    /// Static positions are now known: hand queued absolute boxes to their containing blocks.
     fn flush_abs_queue(&mut self) {
-        while let Some((n, x, y, w)) = self.abs_queue.pop() {
-            self.abs_box(n, x, y, w, y);
+        let level = self.iso;
+        while let Some((node, x, y, w)) = self.abs_queue.pop() {
+            self.pending_abs.push(AbsEntry {
+                node,
+                static_x: x,
+                static_y: y,
+                static_w: w,
+                level,
+            });
+        }
+    }
+
+    /// Leaving a scratch layout section: its leftover absolute boxes cannot wait for an outer
+    /// containing block (their coordinates are relative), so place them against their static box.
+    fn flush_isolated(&mut self) {
+        let level = self.iso;
+        let (mine, rest): (Vec<AbsEntry>, Vec<AbsEntry>) = std::mem::take(&mut self.pending_abs).into_iter().partition(|e| e.level >= level);
+        self.pending_abs = rest;
+        for e in mine {
+            let cb = Rect {
+                x: e.static_x,
+                y: e.static_y,
+                w: e.static_w,
+                h: 0.0,
+            };
+            self.abs_box(e.node, cb, e.static_x, e.static_y, e.static_w);
         }
     }
 
@@ -1077,7 +1259,11 @@ impl<'a> Ctx<'a> {
             Self::clamp_w(s, content, avail_w) + extra
         };
         let saved = std::mem::take(&mut self.out);
+        self.iso += 1;
         let r = self.block(n, ml, mt, avail_w, Some(border_w), true);
+        self.flush_abs_queue();
+        self.flush_isolated();
+        self.iso -= 1;
         let frags = std::mem::replace(&mut self.out, saved);
         (frags, ml + border_w + mr, mt + r.border_h + mb)
     }
@@ -1178,7 +1364,11 @@ impl<'a> Ctx<'a> {
                 self.push_item(col, n, ItemKind::Break, st, false);
                 let saved = std::mem::take(&mut self.out);
                 let mt = nz(st.margin[0]);
+                self.iso += 1;
                 let r = self.block(n, 0.0, mt, avail_w, None, true);
+                self.flush_abs_queue();
+                self.flush_isolated();
+                self.iso -= 1;
                 let frags = std::mem::replace(&mut self.out, saved);
                 let h = mt + r.border_h + nz(st.margin[2]);
                 self.push_item(col, n, ItemKind::Atomic { frags, w: avail_w, h }, st, false);
@@ -2558,5 +2748,48 @@ mod tests {
             .rposition(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == 100.0 && border_box.h == 50.0));
         let first_text = r.fragments.iter().position(|f| matches!(f, Fragment::Text { .. }));
         assert!(last_box > first_text, "floats paint after in-flow content of their BFC");
+    }
+
+    #[test]
+    fn absolute_uses_nearest_positioned_ancestor() {
+        let html = "<body style='margin:0'><div style='height:30px'></div>\
+            <div style='position:relative;margin-left:40px;width:200px;height:100px;padding:5px'>\
+              <div><div><div style='position:absolute;right:10px;bottom:0;width:20px;height:7px'></div></div></div>\
+              <div style='position:absolute;top:50%;left:0;width:11px;height:3px'></div>\
+            </div>\
+            <div style='position:fixed;top:0;right:0;width:13px;height:13px'></div>";
+        let r = run(html, 400.0);
+        let b = boxes(&r);
+        let find = |w: f32, h: f32| b.iter().copied().find(|r| r.w == w && r.h == h).expect("box");
+        // containing block = padding box of the relative div: x 40..250, y 30..140
+        let a = find(20.0, 7.0);
+        assert_eq!((a.x, a.y), (40.0 + 210.0 - 10.0 - 20.0, 30.0 + 110.0 - 7.0), "right/bottom against the CB");
+        let c = find(11.0, 3.0);
+        assert_eq!((c.x, c.y), (40.0, 30.0 + 55.0), "top:50% of the CB height");
+        let f = find(13.0, 13.0);
+        assert_eq!((f.x, f.y), (387.0, 0.0), "fixed uses the viewport");
+        assert!(
+            !r.fragments.iter().any(|f| matches!(f, Fragment::LayerStart { .. } | Fragment::LayerEnd)),
+            "markers stripped"
+        );
+    }
+
+    #[test]
+    fn z_index_orders_paint() {
+        let html = "<body style='margin:0'><div style='position:relative'>\
+            <div style='position:absolute;z-index:5;width:15px;height:15px'></div>\
+            <div style='position:absolute;z-index:-1;width:16px;height:16px'></div>\
+            <div style='position:relative;width:17px;height:17px'></div>\
+            <div style='width:18px;height:18px'></div></div>";
+        let r = run(html, 400.0);
+        let pos = |w: f32| {
+            r.fragments
+                .iter()
+                .position(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == w && border_box.h == w))
+                .expect("box")
+        };
+        assert!(pos(16.0) < pos(18.0), "negative z below in-flow content");
+        assert!(pos(18.0) < pos(17.0), "positioned (z auto) above in-flow content");
+        assert!(pos(17.0) < pos(15.0), "z-index 5 on top");
     }
 }

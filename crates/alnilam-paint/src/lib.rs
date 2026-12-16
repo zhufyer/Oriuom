@@ -90,6 +90,7 @@ pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> 
             }
             Fragment::ClipStart { rect } => dl.push(DisplayItem::PushClip(*rect)),
             Fragment::ClipEnd => dl.push(DisplayItem::PopClip),
+            Fragment::LayerStart { .. } | Fragment::LayerEnd => {}
             Fragment::Text {
                 x,
                 y,
