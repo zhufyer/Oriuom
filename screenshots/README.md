@@ -9,6 +9,21 @@ Rendered on 2026-12-16 from the live sites. Pages change over time, so a re-rend
 may look different. Third-party page content belongs to its owners (see
 [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)).
 
+## v0.4.0 — Sprint 4 (SVG & WebP, positioning & z-index, ::before/::after, italics)
+
+| Site | Preview | What changed since v0.3.0 | Notes |
+|---|---|---|---|
+| [rust-lang.org](https://www.rust-lang.org) | [<img src="v0.4.0/rust-lang.png" width="240">](v0.4.0/rust-lang.png) | **SVG logo and the four domain icons are drawn** (inline `<svg>` and `<img src=*.svg>`) | Language `<select>` still shows as text |
+| [en.wikipedia — Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) | [<img src="v0.4.0/en-wikipedia.png" width="240">](v0.4.0/en-wikipedia.png) | Wikipedia **SVG wordmark**, *italic* hatnote and terms, `[ edit ]` brackets from `::before`/`::after`, infobox kept above the positioned page container | |
+| [fa.wikipedia — main page](https://fa.wikipedia.org/) | [<img src="v0.4.0/fa-wikipedia-main.png" width="240">](v0.4.0/fa-wikipedia-main.png) | Small SVG icons in the portal boxes now appear | |
+| [fa.wikipedia — «راست»](https://fa.wikipedia.org/wiki/%D8%B1%D8%A7%D8%B3%D8%AA_(%D8%B2%D8%A8%D8%A7%D9%86_%D8%A8%D8%B1%D9%86%D8%A7%D9%85%D9%87%E2%80%8C%D9%86%D9%88%DB%8C%D8%B3%DB%8C)) | [<img src="v0.4.0/fa-wikipedia.png" width="240">](v0.4.0/fa-wikipedia.png) | Wordmark and SVG icons; generated content | |
+| [python.org](https://www.python.org) | [<img src="v0.4.0/python.png" width="240">](v0.4.0/python.png) | SVG logo; header boxes positioned against their real containing block | **Partial**: news dates still overlap titles |
+| [gnu.org](https://www.gnu.org) | [<img src="v0.4.0/gnu.png" width="240">](v0.4.0/gnu.png) | Persian RTL page as before, with SVG/WebP images where used | |
+| [lite.cnn.com](https://lite.cnn.com) | [<img src="v0.4.0/lite-cnn.png" width="240">](v0.4.0/lite-cnn.png) | Unchanged (already correct) | |
+| [Hacker News](https://news.ycombinator.com) | [<img src="v0.4.0/hacker-news.png" width="240">](v0.4.0/hacker-news.png) | SVG "Y" logo | Orange header bar still missing (table sizing) |
+| [info.cern.ch](http://info.cern.ch) | [<img src="v0.4.0/info-cern.png" width="240">](v0.4.0/info-cern.png) | Unchanged | |
+| [example.com](https://example.com) | [<img src="v0.4.0/example.png" width="240">](v0.4.0/example.png) | Unchanged | |
+
 ## v0.3.0 — Sprint 3 (networking, external CSS, flexbox, tables, floats)
 
 | Site | Preview | What works | Notes |

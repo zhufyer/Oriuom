@@ -31,26 +31,26 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alnilam-base"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "alnilam-compositor"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "alnilam-css"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "alnilam-dom"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alnilam-html",
 ]
 
 [[package]]
 name = "alnilam-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alnilam-css",
  "alnilam-dom",
@@ -64,14 +64,14 @@ dependencies = [
 
 [[package]]
 name = "alnilam-html"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "alnilam-image"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image-webp",
  "jpeg-decoder",
@@ -82,11 +82,11 @@ dependencies = [
 
 [[package]]
 name = "alnilam-js"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "alnilam-layout"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alnilam-css",
  "alnilam-dom",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "alnilam-net"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "brotli-decompressor",
  "encoding_rs",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "alnilam-paint"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alnilam-css",
  "alnilam-dom",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "alnilam-style"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alnilam-css",
  "alnilam-dom",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "alnilam-text"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fontdue",
  "rustybuzz",
@@ -605,7 +605,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oriuom-shell"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alnilam-engine",
 ]

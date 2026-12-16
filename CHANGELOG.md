@@ -4,6 +4,31 @@ All notable changes to Oriuom and the Alnilam engine. Versions follow
 [Semantic Versioning](https://semver.org/); while the version is `0.x`, any release
 may contain breaking changes.
 
+## [0.4.0] — 2026-12-16 · Sprint 4 — "pictures, layers and decorations"
+
+Engine **Alnilam 0.4.0**, browser **Oriuom 0.4.0**.
+
+### Added
+- **SVG**: `<img src=*.svg>` and inline `<svg>` rasterized with resvg/usvg + tiny-skia
+  (no text, no external resources) at 2× density; SVG attribute/element casing restored
+  after HTML parsing (`viewBox`, `linearGradient` …).
+- **WebP** decoding (lossy and lossless, with alpha) via `image-webp`.
+- **`srcset` / `sizes`** selection (`x` and `w` descriptors, `max-width`/`min-width` conditions).
+- **Positioning**: absolute boxes use the nearest positioned ancestor's padding box as
+  containing block; `fixed` uses the viewport; `right`/`bottom` and percentage insets.
+- **`z-index` and stacking order**: positioned boxes paint after in-flow content, negative
+  `z-index` below it, ordered by `z-index` then tree order; overflow clips are respected.
+- **`::before` / `::after`** with `content` strings, quotes and CSS escapes (`"\201C"`);
+  icon-font private-use glyphs are skipped.
+- **Italic**: `font-style: italic|oblique` and UA italics (`em`, `i`, `cite` …), drawn as a
+  synthetic 12° oblique with sub-pixel shear.
+
+### Fixed
+- Floats inside a positioned container stay in its layer (Wikipedia infobox).
+
+### Not done this sprint
+- CSS Grid, streaming parse (moved to Sprint 5).
+
 ## [0.3.0] — 2026-12-16 · Sprint 3 — "the engine goes online"
 
 First public, source-available release. Engine **Alnilam 0.3.0**, browser **Oriuom 0.3.0**.

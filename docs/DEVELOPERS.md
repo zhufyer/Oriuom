@@ -11,7 +11,7 @@ or the [website](https://zhufyer.github.io/Oriuom/).*
 and paints it, with Persian and right-to-left text as a first-class citizen and a focus on
 low memory use and speed.
 
-> **Status: 0.3.0 is an early engine preview.** It renders real websites to PNG images.
+> **Status: 0.4.0 is an early engine preview.** It renders real websites to PNG images.
 > There is no JavaScript and no interactive window yet.
 
 <p>
@@ -20,7 +20,7 @@ low memory use and speed.
   <img alt="license" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-9F8BFF">
 </p>
 
-## Features (0.3.0)
+## Features (0.4.0)
 
 - **Own network stack:** HTTP/1.1 over TLS 1.2/1.3 (rustls), redirects, chunked,
   gzip/deflate/brotli, in-memory cache, charset detection, proxy support.
@@ -31,15 +31,17 @@ low memory use and speed.
   lists with markers, `white-space`, `vertical-align`.
 - **Persian & RTL:** rustybuzz shaping, ZWNJ, Unicode bidi (UAX #9), Persian list
   numbering, embedded **Vazirmatn** font.
-- **Images:** PNG/JPEG, fetched and decoded in parallel.
+- **Images:** PNG, JPEG, **WebP** and **SVG** (`<img>` and inline `<svg>`, via resvg), `srcset`/`sizes`; fetched and decoded in parallel.
+- **Positioning:** relative/absolute/fixed (sticky as relative) with real containing blocks, `z-index` and stacking order.
+- **Generated content:** `::before`/`::after` with `content` strings; italic text (synthetic oblique).
 - **Paint:** display list and a parallel software rasterizer to PNG.
 - **Performance:** styling, layout and painting use every CPU core; engine work for a full
   Wikipedia article is about 65–150 ms, the rest is network time.
-- **Safety & quality:** `forbid(unsafe_code)` in every crate, 63 tests, html5lib conformance
+- **Safety & quality:** `forbid(unsafe_code)` in every crate, 72 tests, html5lib conformance
   harness, benchmarks, clippy-clean, CI on Linux/macOS/Windows.
 
-Not yet: JavaScript, interactive window, GPU rendering, SVG, WebP/AVIF/GIF,
-CSS Grid, web fonts, `::before`/`::after`, z-index.
+Not yet: JavaScript, interactive window, GPU rendering, AVIF/GIF, SVG text,
+CSS Grid, web fonts, streaming parse.
 
 ## Build from source
 
@@ -93,7 +95,8 @@ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warni
 | 0.1 | ✅ | First pipeline: HTML → CSS → layout → paint |
 | 0.2 | ✅ | Persian shaping, RTL/bidi, inline-block, selectors, `@media`, images, CI |
 | 0.3 | ✅ | Networking + TLS, external CSS, network images, preload scanner, lists, flexbox, tables, floats, performance |
-| next | ⏭ | GPU raster (wgpu), compositor thread, real window with scrolling, CSS Grid, positioning, SVG/WebP/GIF, web fonts, HTTP/2 |
+| 0.4 | ✅ | SVG & WebP, `srcset`, positioning with containing blocks, `z-index`, `::before`/`::after`, italics |
+| next | ⏭ | CSS Grid, streaming parse, GPU raster (wgpu), compositor thread, real window with scrolling, GIF, web fonts, HTTP/2 |
 | later | | JavaScript & DOM APIs → multi-process sandbox → full web platform → the Oriuom browser product |
 
 Details: [01-roadmap.md](01-roadmap.md) · history: [CHANGELOG.md](../CHANGELOG.md).
@@ -108,7 +111,7 @@ crates/
   alnilam-dom         arena-based DOM
   alnilam-css         CSS parser, selectors, @media/@supports/@import, var(), calc()
   alnilam-text        fonts, shaping (rustybuzz), bidi, Persian/Latin fallback
-  alnilam-image       PNG/JPEG decoding (parallel)
+  alnilam-image       PNG/JPEG/WebP/SVG decoding (parallel), srcset
   alnilam-style       cascade with rule index and ancestor Bloom filter
   alnilam-layout      block / inline / flex / table / float
   alnilam-paint       display list and rasterization
@@ -154,16 +157,18 @@ Copyright © 2026 [zhufyer](https://github.com/zhufyer).
 **Alnilam (النیلام)** موتور رندر آن است: صفحه را دانلود می‌کند، HTML و CSS را تجزیه می‌کند،
 می‌چیند و رسم می‌کند؛ با پشتیبانی درجه‌یک از فارسی و راست‌به‌چپ.
 
-> **وضعیت: نسخه‌ی ۰٫۳٫۰ پیش‌نمایش اولیه‌ی موتور است.** سایت‌های واقعی را به تصویر PNG تبدیل می‌کند؛ هنوز جاوااسکریپت و پنجره‌ی تعاملی ندارد.
+> **وضعیت: نسخه‌ی ۰٫۴٫۰ پیش‌نمایش اولیه‌ی موتور است.** سایت‌های واقعی را به تصویر PNG تبدیل می‌کند؛ هنوز جاوااسکریپت و پنجره‌ی تعاملی ندارد.
 
-### ویژگی‌های فنی (۰٫۳٫۰)
+### ویژگی‌های فنی (۰٫۴٫۰)
 
 - **پشته‌ی شبکه‌ی اختصاصی:** HTTP/1.1 روی TLS (rustls)، redirect، فشرده‌سازی، کش، تشخیص charset، پروکسی
 - **HTML5** و DOM آرنایی، preload scanner
 - **CSS:** stylesheet خارجی، `@import`، `@media`، `@supports`، `var()`، `calc()` و selectorهای غنی
-- **چیدمان:** block، inline، inline-block، flexbox پایه، جدول، float، فهرست با مارکر
+- **چیدمان:** block، inline، inline-block، flexbox پایه، جدول، float، فهرست با مارکر، positioning با containing block درست و `z-index`
+- **تصاویر:** PNG، JPEG، WebP و SVG (هم `<img>` و هم `<svg>` درون صفحه)، انتخاب از `srcset`
+- **محتوای تولیدی:** `::before`/`::after` با `content`، متن ایتالیک (oblique مصنوعی)
 - **فارسی و راست‌به‌چپ:** شکل‌دهی با rustybuzz، نیم‌فاصله، الگوریتم دوجهتی یونیکد، شماره‌گذاری فارسی، فونت وزیرمتن داخلی
-- **امنیت و کیفیت:** `forbid(unsafe_code)` در همه‌ی crateها، ۶۳ تست، CI روی لینوکس/مک/ویندوز
+- **امنیت و کیفیت:** `forbid(unsafe_code)` در همه‌ی crateها، ۷۲ تست، CI روی لینوکس/مک/ویندوز
 
 ### ساختن از روی کد
 

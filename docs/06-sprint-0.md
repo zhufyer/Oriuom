@@ -141,14 +141,38 @@
 - `::before`/`::after` و CSS nesting پشتیبانی نمی‌شوند (selector یا بلوک رد می‌شود)
 - پارس استریمی و HTTP/2 انجام نشده
 
-## اسپرینت ۴ (بعدی) — فاز ۳: GPU، compositor و layout مدرن
-- [ ] **Raster روی GPU با wgpu** (Vulkan/Metal/DX12): همان display list؛ اطلس glyph روی GPU، مستطیل‌ها و تصاویر به‌صورت instanced quads، clip با scissor/stencil؛ rasterizer نرم‌افزاری به‌عنوان مرجع تست پیکسلی باقی می‌ماند
-- [ ] **Compositor روی نخ جدا** (`alnilam-compositor`): لایه‌بندی (stacking context، `overflow` اسکرول‌شونده، `position: fixed`)، اسکرول و انیمیشن transform/opacity بدون نخ اصلی؛ کاشی‌بندی و invalidation افزایشی
-- [ ] **پنجره‌ی واقعی** در `oriuom-shell` (winit) با اسکرول؛ هدف ۶۰fps+ روی صفحات ویکی‌پدیا
-- [ ] **CSS Grid** (template rows/columns، `fr`، `repeat()`، `gap`، `grid-area`، auto-placement)
-- [ ] **positioning کامل**: containing block درست (نزدیک‌ترین جد positioned)، `inset`، `sticky`، `z-index` و stacking context؛ **float کامل** (شکل‌های پیچیده‌تر، floatهای درون inline، `shape-outside` بعداً)
-- [ ] **قالب‌های تصویر بیشتر**: WebP، GIF (فریم اول، سپس انیمیشن)، AVIF؛ **SVG پایه** (path/rect/circle/text با resvg/tiny-skia یا پیاده‌سازی داخلی)؛ `srcset`/`sizes`، `background-image`، decode تنبل خارج از viewport
-- [ ] `::before`/`::after` و `content`، `font-family` و فونت‌های وب (`@font-face` با WOFF2)، italic
-- [ ] استایل موازی (rayon) با style sharing cache؛ هدف: style لاتین زیر ۱۲ms
-- [ ] باقی‌مانده‌ی فاز ۲: پارس استریمی (توکنایز chunk به chunk و preload پیش از پایان دانلود HTML)، HTTP/2 (ALPN `h2`)، کش دیسک با Cache-Control/ETag؛ معیار FCP زیر ۴۰۰ms روی صفحه‌ی مرجع محلی
-- [ ] criterion برای بنچمارک‌ها و گزارش رگرسیون در CI؛ html5lib tree-construction (هدف ۸۰٪)
+## اسپرینت ۴ — تصاویر SVG/WebP، positioning و z-index، ::before/::after و ایتالیک ✅ (نسخه‌ی ۰٫۴٫۰)
+
+### ۱. SVG، WebP و srcset ✅
+- [x] **SVG پایه** با resvg/usvg و tiny-skia (بدون متن و منابع خارجی): هم `<img src=*.svg>` و هم `<svg>` درون صفحه؛ رسم با چگالی ۲× و اندازه‌ی ذاتی جدا از اندازه‌ی پیکسلی؛ سقف ۲۰۴۸ پیکسل برای هر ضلع
+- [x] بازگرداندن حروف بزرگ/کوچک نام‌های SVG پس از پارس HTML (`viewBox`، `linearGradient`، `clipPath`…) و افزودن `xmlns`
+- [x] **WebP** (lossy/lossless، با آلفا) با crate `image-webp`؛ تشخیص قالب از روی امضای فایل (`RIFF…WEBP`)
+- [x] **`srcset`/`sizes`**: توصیف‌گرهای `x` و `w`، شرط‌های `max-width`/`min-width`؛ لوگوی SVG سایت rust-lang و ویکی‌پدیا اکنون دیده می‌شوند
+
+### ۲. positioning و stacking ✅
+- [x] containing block درست: padding box نزدیک‌ترین جد positioned؛ `fixed` نسبت به viewport؛ `right`/`bottom` و درصد در `top`
+- [x] **`z-index` و ترتیب رسم** (ساده‌شده‌ی Appendix E): لایه‌های منفی زیر محتوای عادی، بقیه رویش، به ترتیب `z-index` و سپس ترتیب درخت؛ clip ناشی از `overflow` حفظ می‌شود
+- [x] floatهای داخل جعبه‌ی positioned در لایه‌ی همان جعبه می‌مانند (رفع ناپدید شدن infobox ویکی‌پدیای انگلیسی)
+- [ ] `sticky` واقعی (فعلاً مثل relative)؛ stacking context برای `opacity`/`transform`
+
+### ۳. ::before / ::after و ایتالیک ✅
+- [x] عناصر تولیدی `::before`/`::after` (و نحو قدیمی `:before`) با `content` رشته‌ای، `open-quote`/`close-quote` و escapeهای CSS مثل `"\201C"`؛ نویسه‌های Private Use (فونت آیکن) حذف می‌شوند تا مربع خالی رسم نشود
+- [x] عناصر تولیدی در `:first-child`/`:nth-*` و combinatorهای خواهری دیده نمی‌شوند
+- [x] **ایتالیک**: `font-style: italic|oblique` و ایتالیک پیش‌فرض `em`/`i`/`cite`؛ چون وزیرمتن نسخه‌ی ایتالیک ندارد، شیب مصنوعی ۱۲ درجه با تقسیم زیرپیکسلی پوشش رسم می‌شود
+
+### ۴. CSS Grid ⏭
+- [ ] انجام نشد (محدودیت زمان این اسپرینت) — به اسپرینت ۵ منتقل شد
+
+### ۵. پارس استریمی ⏭
+- [ ] انجام نشد — به اسپرینت ۵ منتقل شد
+
+**نتیجه:** ۷۲ تست (۹ تست تازه)، clippy و fmt تمیز، بدون `unsafe` و بدون `unwrap` در کد اصلی. زمان موتور برای مقاله‌ی ویکی‌پدیای انگلیسی (۲۱ هزار گره) حدود ۹۵ms (style ~۵۴ms، layout ~۷ms، raster ~۶ms)؛ بقیه‌ی زمان شبکه است.
+
+## اسپرینت ۵ (بعدی) — Grid، پارس استریمی و پنجره
+- [ ] **CSS Grid** (template rows/columns، `fr`، `repeat()`، `gap`، `grid-column`/`grid-row` با span، auto-placement)
+- [ ] **پارس استریمی**: توکنایز chunk به chunk حین دانلود و شروع preload پیش از پایان HTML
+- [ ] `position: sticky` واقعی و stacking context برای `opacity`/`transform`
+- [ ] متن در SVG، GIF (فریم اول)، `background-image`
+- [ ] **پنجره‌ی واقعی** در `oriuom-shell` (winit) با اسکرول؛ سپس raster روی GPU (wgpu) و compositor روی نخ جدا
+- [ ] فونت‌های وب (`@font-face` با WOFF2)، استایل موازی با style sharing cache (هدف: style لاتین زیر ۲۰ms)
+- [ ] HTTP/2، کش دیسک؛ criterion برای بنچمارک‌ها

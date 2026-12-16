@@ -8,7 +8,7 @@
 <span dir="rtl">سبک برای سیستم، سریع برای وب.</span></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version" src="https://img.shields.io/badge/version-0.3.0-3D7BFF"></a>
+  <a href="CHANGELOG.md"><img alt="version" src="https://img.shields.io/badge/version-0.4.0-3D7BFF"></a>
   <a href="LICENSE.md"><img alt="license" src="https://img.shields.io/badge/license-free%20for%20personal%20use-9F8BFF"></a>
 </p>
 
@@ -40,11 +40,11 @@ bright star in the middle of Orion's belt.
 
 ### Screenshots
 
-Real websites, drawn entirely by Oriuom (version 0.3):
+Real websites, drawn entirely by Oriuom (version 0.4):
 
-| Persian Wikipedia | Persian Wikipedia article | gnu.org in Persian |
+| Persian Wikipedia | Rust website | gnu.org in Persian |
 |---|---|---|
-| [<img src="screenshots/v0.3.0/fa-wikipedia-main.png" width="270">](screenshots/v0.3.0/fa-wikipedia-main.png) | [<img src="screenshots/v0.3.0/fa-wikipedia.png" width="270">](screenshots/v0.3.0/fa-wikipedia.png) | [<img src="screenshots/v0.3.0/gnu.png" width="270">](screenshots/v0.3.0/gnu.png) |
+| [<img src="screenshots/v0.4.0/fa-wikipedia-main.png" width="270">](screenshots/v0.4.0/fa-wikipedia-main.png) | [<img src="screenshots/v0.4.0/rust-lang.png" width="270">](screenshots/v0.4.0/rust-lang.png) | [<img src="screenshots/v0.4.0/gnu.png" width="270">](screenshots/v0.4.0/gnu.png) |
 
 More pictures, by version: [screenshots/](screenshots/README.md)
 
