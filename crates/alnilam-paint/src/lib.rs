@@ -60,6 +60,45 @@ pub enum DisplayItem {
         y1: f32,
     },
     PopOpacity,
+    /// Following items up to the matching `PopTransform` are drawn through the affine matrix `m`
+    /// (`[a, b, c, d, e, f]`, CSS `matrix()` order, page coordinates): rasterized untransformed
+    /// over `src`, then resampled. `y0..y1` bounds the transformed group.
+    PushTransform {
+        m: [f32; 6],
+        src: Rect,
+        y0: f32,
+        y1: f32,
+    },
+    PopTransform,
+}
+
+/// Vertical extent of `src` mapped through `m`.
+fn transformed_rows(m: &[f32; 6], src: &Rect) -> (f32, f32) {
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (x, y) in [(src.x, src.y), (src.x + src.w, src.y), (src.x, src.y + src.h), (src.x + src.w, src.y + src.h)] {
+        let ty = m[1] * x + m[3] * y + m[5];
+        lo = lo.min(ty);
+        hi = hi.max(ty);
+    }
+    (lo, hi)
+}
+
+/// Index of the `PopTransform` matching the `PushTransform` at `start` (or the list end).
+fn transform_end(dl: &[DisplayItem], start: usize) -> usize {
+    let mut depth = 0;
+    for (j, d) in dl.iter().enumerate().skip(start) {
+        match d {
+            DisplayItem::PushTransform { .. } => depth += 1,
+            DisplayItem::PopTransform => {
+                depth -= 1;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => {}
+        }
+    }
+    dl.len()
 }
 
 impl DisplayItem {
@@ -67,7 +106,10 @@ impl DisplayItem {
         match self {
             DisplayItem::Solid { rect, .. } | DisplayItem::Border { rect, .. } | DisplayItem::Image { rect, .. } => (rect.y, rect.y + rect.h),
             DisplayItem::Text { y, size, .. } => (*y - size * 0.3, *y + size * 1.4),
-            DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::PushOpacity { .. } | DisplayItem::PopOpacity => (f32::NEG_INFINITY, f32::INFINITY),
+            DisplayItem::PushTransform { y0, y1, .. } => (*y0, *y1),
+            DisplayItem::PushClip(_) | DisplayItem::PopClip | DisplayItem::PushOpacity { .. } | DisplayItem::PopOpacity | DisplayItem::PopTransform => {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            }
         }
     }
 
@@ -91,7 +133,16 @@ impl DisplayItem {
                 *y0 += dy;
                 *y1 += dy;
             }
-            DisplayItem::PopClip | DisplayItem::PopOpacity => {}
+            DisplayItem::PushTransform { m, src, y0, y1 } => {
+                // T(d) · M · T(-d): the group's content moves with it
+                m[4] += dx - (m[0] * dx + m[2] * dy);
+                m[5] += dy - (m[1] * dx + m[3] * dy);
+                src.x += dx;
+                src.y += dy;
+                *y0 += dy;
+                *y1 += dy;
+            }
+            DisplayItem::PopClip | DisplayItem::PopOpacity | DisplayItem::PopTransform => {}
         }
         d
     }
@@ -100,8 +151,19 @@ impl DisplayItem {
 /// Fill in the vertical extent of every opacity group from the items inside it.
 fn bound_opacity_groups(dl: &mut [DisplayItem]) {
     let mut stack: Vec<(usize, f32, f32)> = Vec::new();
+    let mut in_transform = 0usize;
     for i in 0..dl.len() {
         match &dl[i] {
+            DisplayItem::PushTransform { .. } if in_transform > 0 => in_transform += 1,
+            DisplayItem::PopTransform => in_transform = in_transform.saturating_sub(1),
+            _ if in_transform > 0 => {}
+            DisplayItem::PushTransform { y0, y1, .. } => {
+                in_transform = 1;
+                if let Some(g) = stack.last_mut() {
+                    g.1 = g.1.min(*y0);
+                    g.2 = g.2.max(*y1);
+                }
+            }
             DisplayItem::PushOpacity { .. } => stack.push((i, f32::INFINITY, f32::NEG_INFINITY)),
             DisplayItem::PopOpacity => {
                 if let Some((at, lo, hi)) = stack.pop() {
@@ -164,6 +226,11 @@ pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> 
                 y1: 0.0,
             }),
             Fragment::OpacityEnd => dl.push(DisplayItem::PopOpacity),
+            Fragment::TransformStart { m, src } => {
+                let (y0, y1) = transformed_rows(m, src);
+                dl.push(DisplayItem::PushTransform { m: *m, src: *src, y0, y1 });
+            }
+            Fragment::TransformEnd => dl.push(DisplayItem::PopTransform),
             Fragment::LayerStart { .. }
             | Fragment::LayerEnd
             | Fragment::StickyStart { .. }
@@ -211,6 +278,8 @@ pub fn build_display_list_with_images(frags: &[Fragment], images: &ImageMap) -> 
         }
     }
     if dl.iter().any(|d| matches!(d, DisplayItem::PushOpacity { .. })) {
+        // opacity groups inside a transform group are bounded in its local space, which is
+        // where they are rasterized
         bound_opacity_groups(&mut dl);
     }
     dl
@@ -251,13 +320,7 @@ impl Canvas {
                         groups: Vec::new(),
                         glyphs: HashMap::new(),
                     };
-                    for item in dl {
-                        let (top, bot) = item.bounds();
-                        if bot < y0 as f32 || top > b.y1 as f32 {
-                            continue; // culled: not in this band
-                        }
-                        b.draw(item, fonts);
-                    }
+                    b.draw_list(dl, fonts);
                 });
             }
         });
@@ -283,7 +346,130 @@ struct Band<'a> {
     glyphs: HashMap<GlyphKey, (alnilam_text::fontdue::Metrics, Vec<u8>)>,
 }
 
+/// Largest offscreen surface a transform group is rasterized into (pixels).
+const MAX_TRANSFORM_AREA: f32 = 16_000_000.0;
+
 impl Band<'_> {
+    /// Draw a display list, culling items outside the band; transform groups are drawn as a unit.
+    fn draw_list(&mut self, dl: &[DisplayItem], fonts: Option<&FontSet>) {
+        let mut i = 0;
+        while i < dl.len() {
+            let item = &dl[i];
+            let (top, bot) = item.bounds();
+            let visible = bot >= self.y0 as f32 && top <= self.y1 as f32;
+            if let DisplayItem::PushTransform { m, src, .. } = item {
+                let end = transform_end(dl, i);
+                if visible {
+                    self.draw_transformed(m, *src, &dl[i + 1..end.min(dl.len())], fonts);
+                }
+                i = end + 1;
+                continue;
+            }
+            if visible {
+                self.draw(item, fonts);
+            }
+            i += 1;
+        }
+    }
+
+    /// Rasterize `items` untransformed over `src` (onto black and onto white, which recovers
+    /// coverage exactly), then resample them through `m` with bilinear filtering.
+    fn draw_transformed(&mut self, m: &[f32; 6], src: Rect, items: &[DisplayItem], fonts: Option<&FontSet>) {
+        let det = m[0] * m[3] - m[1] * m[2];
+        let (sw, sh) = (src.w.ceil().max(0.0), src.h.ceil().max(0.0));
+        if det.abs() < 1e-6 || sw < 1.0 || sh < 1.0 || !det.is_finite() {
+            return; // degenerate: nothing visible
+        }
+        if sw * sh > MAX_TRANSFORM_AREA {
+            self.draw_list(items, fonts); // too large to buffer: draw untransformed
+            return;
+        }
+        // device-space bounds of the transformed group ∩ band ∩ clip
+        let (mut dx0, mut dy0, mut dx1, mut dy1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (x, y) in [(src.x, src.y), (src.x + sw, src.y), (src.x, src.y + sh), (src.x + sw, src.y + sh)] {
+            let (tx, ty) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+            dx0 = dx0.min(tx);
+            dy0 = dy0.min(ty);
+            dx1 = dx1.max(tx);
+            dy1 = dy1.max(ty);
+        }
+        let (bx0, by0, bx1, by1) = self.bounds();
+        let x0 = (dx0.floor() as i32).max(bx0);
+        let x1 = (dx1.ceil() as i32).min(bx1);
+        let y0 = (dy0.floor() as i32).max(by0);
+        let y1 = (dy1.ceil() as i32).min(by1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (w, h) = (sw as usize, sh as usize);
+        let local: Vec<DisplayItem> = items.iter().map(|d| d.translated(-src.x, -src.y)).collect();
+        let mut layers: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        for (k, bg) in [0u8, 255].into_iter().enumerate() {
+            let mut buf = vec![bg; w * h * 4];
+            let mut sub = Band {
+                px: &mut buf,
+                w,
+                y0: 0,
+                y1: h,
+                clip: Vec::new(),
+                groups: Vec::new(),
+                glyphs: std::mem::take(&mut self.glyphs),
+            };
+            sub.draw_list(&local, fonts);
+            self.glyphs = std::mem::take(&mut sub.glyphs);
+            layers[k] = buf;
+        }
+        // premultiplied RGBA: colour over black is the premultiplied colour; the difference
+        // between the white and black renders is the uncovered part
+        let [black, white] = layers;
+        let mut pm = black;
+        for (p, wh) in pm.as_chunks_mut::<4>().0.iter_mut().zip(white.as_chunks::<4>().0) {
+            let gap = (wh[0] as u32 + wh[1] as u32 + wh[2] as u32).saturating_sub(p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+            let a = 255u32.saturating_sub(gap) as u8;
+            p[0] = p[0].min(a);
+            p[1] = p[1].min(a);
+            p[2] = p[2].min(a);
+            p[3] = a;
+        }
+        // inverse matrix
+        let inv = [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det];
+        let sample = |xi: i64, yi: i64| -> [f32; 4] {
+            if xi < 0 || yi < 0 || xi >= w as i64 || yi >= h as i64 {
+                return [0.0; 4];
+            }
+            let i = (yi as usize * w + xi as usize) * 4;
+            [pm[i] as f32, pm[i + 1] as f32, pm[i + 2] as f32, pm[i + 3] as f32]
+        };
+        for y in y0..y1 {
+            let row = (y as usize - self.y0) * self.w * 4;
+            for x in x0..x1 {
+                let (px, py) = (x as f32 + 0.5 - m[4], y as f32 + 0.5 - m[5]);
+                let u = inv[0] * px + inv[2] * py - src.x - 0.5;
+                let v = inv[1] * px + inv[3] * py - src.y - 0.5;
+                if u < -1.0 || v < -1.0 || u > w as f32 || v > h as f32 {
+                    continue;
+                }
+                let (ui, vi) = (u.floor() as i64, v.floor() as i64);
+                let (fu, fv) = (u - ui as f32, v - vi as f32);
+                let (s00, s10, s01, s11) = (sample(ui, vi), sample(ui + 1, vi), sample(ui, vi + 1), sample(ui + 1, vi + 1));
+                let mut c = [0f32; 4];
+                for k in 0..4 {
+                    let top = s00[k] + (s10[k] - s00[k]) * fu;
+                    let bot = s01[k] + (s11[k] - s01[k]) * fu;
+                    c[k] = top + (bot - top) * fv;
+                }
+                if c[3] < 0.5 {
+                    continue;
+                }
+                let ia = 1.0 - c[3] / 255.0;
+                let i = row + x as usize * 4;
+                for k in 0..3 {
+                    self.px[i + k] = (c[k] + self.px[i + k] as f32 * ia).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
     /// Current drawable area: band ∩ clip.
     #[inline]
     fn bounds(&self) -> (i32, i32, i32, i32) {
@@ -505,6 +691,8 @@ impl Band<'_> {
                 self.glyphs = cache;
             }
             DisplayItem::Image { rect, image } => self.image(*rect, image),
+            // drawn as a unit by `draw_list`
+            DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => {}
         }
     }
 
@@ -649,6 +837,67 @@ mod tests {
         // a translated list (viewport render) moves the group bounds too
         let moved: Vec<DisplayItem> = dl.iter().map(|d| d.translated(0.0, -10.0)).collect();
         assert!(matches!(moved[0], DisplayItem::PushOpacity { y0, .. } if y0 == -10.0));
+    }
+
+    #[test]
+    fn rotated_and_skewed_groups() {
+        // a 40×40 red square at (40, 40) rotated 45° about its centre (60, 60)
+        let (sn, cs) = std::f32::consts::FRAC_PI_4.sin_cos();
+        let (ox, oy) = (60.0, 60.0);
+        let m = [cs, sn, -sn, cs, ox - (cs * ox - sn * oy), oy - (sn * ox + cs * oy)];
+        let sq = Rect {
+            x: 40.0,
+            y: 40.0,
+            w: 40.0,
+            h: 40.0,
+        };
+        let (y0, y1) = transformed_rows(&m, &sq);
+        let dl = vec![
+            DisplayItem::PushTransform { m, src: sq, y0, y1 },
+            DisplayItem::Solid {
+                rect: sq,
+                color: Color::rgb(255, 0, 0),
+            },
+            DisplayItem::PopTransform,
+        ];
+        let mut c = Canvas::new(120, 300, Color::WHITE);
+        c.paint(&dl, None);
+        let px = |c: &Canvas, x: usize, y: usize| {
+            let i = (y * c.width + x) * 4;
+            [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2]]
+        };
+        assert_eq!(px(&c, 60, 60), [255, 0, 0], "centre stays");
+        assert_eq!(px(&c, 42, 42), [255, 255, 255], "old corner is uncovered");
+        // the diamond reaches 60 ± 28.28 along the axes
+        assert_eq!(px(&c, 60, 34), [255, 0, 0], "tip above the old top edge");
+        assert_eq!(px(&c, 85, 60), [255, 0, 0], "tip right of the old right edge");
+        assert_eq!(px(&c, 60, 30), [255, 255, 255], "beyond the tip");
+        let edge = px(&c, 60, 32)[1];
+        assert!(edge > 0, "antialiased tip edge");
+        // a translated list moves the whole group
+        let moved: Vec<DisplayItem> = dl.iter().map(|d| d.translated(0.0, 100.0)).collect();
+        let mut c2 = Canvas::new(120, 300, Color::WHITE);
+        c2.paint(&moved, None);
+        assert_eq!(px(&c2, 60, 134), [255, 0, 0]);
+        assert_eq!(px(&c2, 42, 142), [255, 255, 255]);
+
+        // skewX(45deg) about (60, 60): rows shift right by (y - 60)
+        let m = [1.0, 0.0, 1.0, 1.0, -60.0, 0.0];
+        let (y0, y1) = transformed_rows(&m, &sq);
+        let dl = vec![
+            DisplayItem::PushTransform { m, src: sq, y0, y1 },
+            DisplayItem::Solid {
+                rect: sq,
+                color: Color::rgb(0, 0, 255),
+            },
+            DisplayItem::PopTransform,
+        ];
+        let mut c = Canvas::new(120, 300, Color::WHITE);
+        c.paint(&dl, None);
+        assert_eq!(px(&c, 25, 42), [0, 0, 255], "top row shifted left");
+        assert_eq!(px(&c, 75, 42), [255, 255, 255]);
+        assert_eq!(px(&c, 95, 77), [0, 0, 255], "bottom row shifted right");
+        assert_eq!(px(&c, 45, 77), [255, 255, 255]);
     }
 
     #[test]

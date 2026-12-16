@@ -155,6 +155,9 @@ pub enum Fragment {
         z: i32,
         context: bool,
         opacity: f32,
+        /// A rotate/skew `transform`: `[a, b, c, d, e, f]` relative to the centre of the box
+        /// before the marker (the transform origin), applied when the layer is stacked.
+        transform: Option<[f32; 6]>,
     },
     LayerEnd,
     /// Everything up to the matching `OpacityEnd` is composited as one group with `alpha`.
@@ -162,6 +165,14 @@ pub enum Fragment {
         alpha: f32,
     },
     OpacityEnd,
+    /// Everything up to the matching `TransformEnd` is drawn through the affine matrix `m`
+    /// (`[a, b, c, d, e, f]`: x' = a·x + c·y + e, y' = b·x + d·y + f, page coordinates).
+    /// `src` bounds the group's untransformed content.
+    TransformStart {
+        m: [f32; 6],
+        src: Rect,
+    },
+    TransformEnd,
     /// Internal marker: the `Box` just before it (a `position: sticky` element) and everything up
     /// to the matching `StickyEnd` are shifted once layout is complete. Never present in a [`LayoutResult`].
     StickyStart {
@@ -190,7 +201,15 @@ impl Fragment {
                 *x += dx;
                 *y += dy;
             }
+            Fragment::TransformStart { m, src } => {
+                // T(d) · M · T(-d), so the group keeps its place relative to the moved content
+                m[4] += dx - (m[0] * dx + m[2] * dy);
+                m[5] += dy - (m[1] * dx + m[3] * dy);
+                src.x += dx;
+                src.y += dy;
+            }
             Fragment::ClipEnd
+            | Fragment::TransformEnd
             | Fragment::LayerStart { .. }
             | Fragment::LayerEnd
             | Fragment::OpacityStart { .. }
@@ -430,6 +449,53 @@ fn apply_sticky(frags: &mut Vec<Fragment>, doc: &Document, styles: &StyleMap, vp
     frags.retain(|f| !matches!(f, Fragment::StickyStart { .. } | Fragment::StickyEnd));
 }
 
+/// Wrap a stacked layer (its own box first) in a transform group: the local matrix `t`, relative
+/// to the centre of that box, becomes an absolute page-space matrix.
+fn wrap_transform(inner: &mut Vec<Fragment>, t: [f32; 6]) {
+    let Some(Fragment::Box { border_box: r, .. }) = inner.first() else { return };
+    let (ox, oy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let [a, b, c, d, e, f] = t;
+    // T(o + t) · L · T(-o)
+    let m = [a, b, c, d, ox + e - (a * ox + c * oy), oy + f - (b * ox + d * oy)];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut grow = |r: Rect| {
+        if r.w > 0.0 && r.h > 0.0 {
+            x0 = x0.min(r.x);
+            y0 = y0.min(r.y);
+            x1 = x1.max(r.x + r.w);
+            y1 = y1.max(r.y + r.h);
+        }
+    };
+    for f in inner.iter() {
+        match f {
+            Fragment::Box { border_box: r, .. } | Fragment::Image { rect: r, .. } => grow(*r),
+            Fragment::Text { x, y, font_size, width, .. } => grow(Rect {
+                x: x - font_size * 0.3,
+                y: y - font_size * 0.3,
+                w: width + font_size * 0.6,
+                h: font_size * 1.7,
+            }),
+            _ => {}
+        }
+    }
+    if x0 > x1 {
+        return;
+    }
+    inner.insert(
+        0,
+        Fragment::TransformStart {
+            m,
+            src: Rect {
+                x: x0.floor(),
+                y: y0.floor(),
+                w: (x1.ceil() - x0.floor()),
+                h: (y1.ceil() - y0.floor()),
+            },
+        },
+    );
+    inner.push(Fragment::TransformEnd);
+}
+
 /// Reorder fragments into paint order (CSS 2.1 Appendix E, simplified): inside each stacking
 /// context (or clip), descendant layers with negative `z-index` paint right after its background,
 /// the rest after its in-flow content, ordered by `z-index` then tree order. Layers of positioned
@@ -461,12 +527,20 @@ fn stack_layers(frags: Vec<Fragment>) -> Vec<Fragment> {
         let mut layers: Vec<Layer> = Vec::new();
         while let Some(f) = it.next() {
             match f {
-                Fragment::LayerStart { z, context: ctx, opacity } => {
+                Fragment::LayerStart {
+                    z,
+                    context: ctx,
+                    opacity,
+                    transform,
+                } => {
                     // tree order is the order layers *start* in (a parent before its descendants)
                     *seq += 1;
                     let order = *seq;
                     let head: Vec<Fragment> = own.pop().into_iter().collect();
                     let (mut inner, escaped) = group(it, head, seq, ctx);
+                    if let Some(t) = transform {
+                        wrap_transform(&mut inner, t);
+                    }
                     if opacity < 1.0 {
                         inner.insert(0, Fragment::OpacityStart { alpha: opacity });
                         inner.push(Fragment::OpacityEnd);
@@ -1069,6 +1143,7 @@ impl<'a> Ctx<'a> {
                 z: s.z_index.unwrap_or(0),
                 context: s.stacking_context(),
                 opacity: s.opacity,
+                transform: None,
             });
         }
         // a BFC root contains its floats and is not affected by outside ones
@@ -1266,7 +1341,13 @@ impl<'a> Ctx<'a> {
                 self.translate_from(frag_index, dx, dy);
             }
         }
-        if let Some(tf) = s.transform.filter(|_| !is_root) {
+        if let Some(tf) = s.transform.filter(|t| !is_root && t.is_general()) {
+            // rotate / skew: drawn through the matrix when the layer is stacked
+            let m = tf.matrix(border_w, border_h);
+            if let Some(Fragment::LayerStart { transform, .. }) = self.out[frag_index..].iter_mut().find(|f| matches!(f, Fragment::LayerStart { .. })) {
+                *transform = Some(m);
+            }
+        } else if let Some(tf) = s.transform.filter(|_| !is_root) {
             if tf.sx != 1.0 || tf.sy != 1.0 {
                 // transform-origin: 50% 50% of the border box
                 if let Some(Fragment::Box { border_box: r, .. }) = self.out.get(frag_index) {
@@ -3408,6 +3489,55 @@ mod tests {
         assert_eq!(t.x, 0.0, "left: 0 of the li");
         let li = box_w(&r, 400.0);
         assert!((t.y - (li.y + li.h / 2.0)).abs() < 0.5, "top: 50% of the li ({t:?} in {li:?})");
+    }
+
+    #[test]
+    fn rotate_becomes_a_transform_group() {
+        let html = "<body style='margin:0'><div style='margin-left:100px;width:200px;height:100px;\
+            transform:translateX(10px) rotate(90deg)'><div style='width:50px;height:20px'></div></div>\
+            <div style='width:201px;height:10px'></div>";
+        let r = run(html, 800.0);
+        let at = r.fragments.iter().position(|f| matches!(f, Fragment::TransformStart { .. }));
+        let end = r.fragments.iter().position(|f| matches!(f, Fragment::TransformEnd));
+        let (Some(at), Some(end)) = (at, end) else {
+            panic!("no transform group: {:?}", r.fragments)
+        };
+        assert!(at < end);
+        let Fragment::TransformStart { m, src } = r.fragments[at] else {
+            unreachable!()
+        };
+        // geometry is left untransformed inside the group
+        assert_eq!(
+            box_w(&r, 200.0),
+            Rect {
+                x: 100.0,
+                y: 0.0,
+                w: 200.0,
+                h: 100.0
+            }
+        );
+        assert_eq!(
+            src,
+            Rect {
+                x: 100.0,
+                y: 0.0,
+                w: 200.0,
+                h: 100.0
+            }
+        );
+        // the centre (200, 50) maps to itself plus the translation
+        let p = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        assert!(near(p(200.0, 50.0), (210.0, 50.0)), "{m:?}");
+        // the top-left corner swings to the top-right of the rotated box
+        assert!(near(p(100.0, 0.0), (260.0, -50.0)), "{:?}", p(100.0, 0.0));
+        // the child is inside the group; later content is unaffected
+        let child = r
+            .fragments
+            .iter()
+            .position(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == 50.0));
+        assert!(child.is_some_and(|c| c > at && c < end));
+        assert_eq!(box_w(&r, 201.0).y, 100.0);
     }
 
     #[test]

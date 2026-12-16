@@ -227,17 +227,22 @@ pub enum Position {
     Sticky,
 }
 
-/// A 2-D `transform`, reduced to what the painter can draw: translation and axis-aligned scale.
-/// Functions it cannot draw (rotate, skew, 3-D) still make the element a stacking context and a
-/// containing block; they are recorded in `unsupported`.
+/// A 2-D `transform` as an affine matrix about the transform origin (50% 50%).
+///
+/// `m` is the linear part `[a, b, c, d]` (CSS `matrix(a, b, c, d, e, f)` order); `tx`/`ty` the
+/// translation, whose percentages refer to the element's own border box. `cross` holds
+/// translation percentages of the *other* axis that rotate/skew carry over (x += cross[0] % of
+/// the height, y += cross[1] % of the width). `sx`/`sy` mirror `a`/`d` for the axis-aligned case.
+/// 3-D functions and `perspective` still make a stacking context and are recorded in `unsupported`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform {
-    /// Translation; percentages refer to the element's own border box.
     pub tx: Dim,
     pub ty: Dim,
     pub sx: f32,
     pub sy: f32,
-    /// rotate / skew / perspective / 3-D functions were present (not painted).
+    pub m: [f32; 4],
+    pub cross: [f32; 2],
+    /// perspective / 3-D functions were present (not painted).
     pub unsupported: bool,
 }
 
@@ -247,8 +252,29 @@ impl Transform {
         ty: Dim::Px(0.0),
         sx: 1.0,
         sy: 1.0,
+        m: [1.0, 0.0, 0.0, 1.0],
+        cross: [0.0, 0.0],
         unsupported: false,
     };
+
+    /// Rotation or skew present: the painter needs the general matrix path.
+    pub fn is_general(&self) -> bool {
+        self.m[1].abs() > 1e-6 || self.m[2].abs() > 1e-6
+    }
+
+    /// The full matrix `[a, b, c, d, e, f]` for a border box of `w`×`h`, relative to the
+    /// transform origin.
+    pub fn matrix(&self, w: f32, h: f32) -> [f32; 6] {
+        let [a, b, c, d] = self.m;
+        [
+            a,
+            b,
+            c,
+            d,
+            self.tx.resolve(w) + self.cross[0] * h / 100.0,
+            self.ty.resolve(h) + self.cross[1] * w / 100.0,
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1140,11 +1166,8 @@ fn parse_transform(values: &[Value], fs: f32, env: &Env) -> Option<Transform> {
         let open = f.find('(')?;
         let name = f[..open].trim().to_ascii_lowercase();
         let inner = f.get(open + 1..f.len().saturating_sub(1))?;
-        let args: Vec<Value> = alnilam_css::split_top_level(inner, b',')
-            .iter()
-            .flat_map(|a| a.split_whitespace())
-            .filter_map(alnilam_css::parse_value)
-            .collect();
+        let raw: Vec<&str> = alnilam_css::split_top_level(inner, b',').iter().flat_map(|a| a.split_whitespace()).collect();
+        let args: Vec<Value> = raw.iter().copied().filter_map(alnilam_css::parse_value).collect();
         let length = |i: usize| -> Option<Dim> {
             match args.get(i) {
                 None => Some(Dim::Px(0.0)),
@@ -1158,60 +1181,68 @@ fn parse_transform(values: &[Value], fs: f32, env: &Env) -> Option<Transform> {
                 _ => None,
             }
         };
-        // a translation after a scale is itself scaled
+        // an angle in radians; a missing optional angle is 0
+        let angle = |i: usize| -> Option<f32> {
+            let Some(a) = raw.get(i) else { return Some(0.0) };
+            parse_angle(a)
+        };
+        // append a matrix function: M = M · F (CSS applies functions to points right to left)
+        let mul = |t: &mut Transform, f: [f32; 4]| {
+            let [a, b, c, d] = t.m;
+            t.m = [a * f[0] + c * f[1], b * f[0] + d * f[1], a * f[2] + c * f[3], b * f[2] + d * f[3]];
+        };
+        // a translation after a linear function is itself transformed by it
         let add = |t: &mut Transform, x: Dim, y: Dim| {
-            let sc = |d: Dim, k: f32| match d {
-                Dim::Px(v) => Dim::Px(v * k),
-                Dim::Pct(p) => Dim::Pct(p * k),
-                Dim::Calc(v, p) => Dim::Calc(v * k, p * k),
-            };
-            let plus = |a: Dim, b: Dim| {
-                let (ap, aq) = dim_parts(a);
-                let (bp, bq) = dim_parts(b);
-                let (px, q) = (ap + bp, aq + bq);
-                if q == 0.0 {
-                    Dim::Px(px)
-                } else if px == 0.0 {
-                    Dim::Pct(q)
-                } else {
-                    Dim::Calc(px, q)
-                }
-            };
-            t.tx = plus(t.tx, sc(x, t.sx));
-            t.ty = plus(t.ty, sc(y, t.sy));
+            let [a, b, c, d] = t.m;
+            let (xp, xq) = dim_parts(x);
+            let (yp, yq) = dim_parts(y);
+            let (tp, tq) = dim_parts(t.tx);
+            t.tx = dim_from(tp + a * xp + c * yp, tq + a * xq);
+            let (tp, tq) = dim_parts(t.ty);
+            t.ty = dim_from(tp + b * xp + d * yp, tq + d * yq);
+            t.cross[0] += c * yq;
+            t.cross[1] += b * xq;
         };
         match name.as_str() {
-            "translate" => {
+            "translate" | "translate3d" => {
                 let x = length(0)?;
                 add(&mut t, x, length(1)?);
             }
             "translatex" => add(&mut t, length(0)?, Dim::Px(0.0)),
             "translatey" => add(&mut t, Dim::Px(0.0), length(0)?),
-            "translate3d" => {
-                let x = length(0)?;
-                add(&mut t, x, length(1)?);
-            }
             "scale" | "scale3d" => {
                 let x = number(0)?;
                 let y = if name == "scale" { number(1).unwrap_or(x) } else { number(1)? };
-                t.sx *= x;
-                t.sy *= y;
+                mul(&mut t, [x, 0.0, 0.0, y]);
             }
-            "scalex" => t.sx *= number(0)?,
-            "scaley" => t.sy *= number(0)?,
+            "scalex" => mul(&mut t, [number(0)?, 0.0, 0.0, 1.0]),
+            "scaley" => mul(&mut t, [1.0, 0.0, 0.0, number(0)?]),
+            "rotate" | "rotatez" => {
+                let r = angle(0)?;
+                let (sn, cs) = r.sin_cos();
+                mul(&mut t, [cs, sn, -sn, cs]);
+            }
+            "skew" => {
+                let (ax, ay) = (angle(0)?, angle(1)?);
+                mul(&mut t, [1.0, ay.tan(), ax.tan(), 1.0]);
+            }
+            "skewx" => mul(&mut t, [1.0, 0.0, angle(0)?.tan(), 1.0]),
+            "skewy" => mul(&mut t, [1.0, angle(0)?.tan(), 0.0, 1.0]),
             "matrix" => {
-                let m: Vec<f32> = (0..6).map(number).collect::<Option<Vec<f32>>>()?;
-                if m[1] != 0.0 || m[2] != 0.0 {
-                    t.unsupported = true;
-                }
+                let m: Vec<f32> = (0..6)
+                    .map(|i| match args.get(i)? {
+                        Value::Number(n) => Some(*n),
+                        Value::Length(n, Unit::Px) => Some(*n),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<f32>>>()?;
                 add(&mut t, Dim::Px(m[4]), Dim::Px(m[5]));
-                t.sx *= m[0];
-                t.sy *= m[3];
+                mul(&mut t, [m[0], m[1], m[2], m[3]]);
             }
-            "rotate" | "rotatex" | "rotatey" | "rotatez" | "rotate3d" | "skew" | "skewx" | "skewy" | "perspective" | "matrix3d" | "translatez" | "scalez" => {
-                // `rotate(0)` and friends are the identity
+            "rotatex" | "rotatey" | "rotate3d" | "perspective" | "matrix3d" | "translatez" | "scalez" => {
+                // `rotateX(0)` and friends are the identity
                 let zero = matches!(args.as_slice(), [Value::Number(n)] | [Value::Length(n, _)] if *n == 0.0)
-                    || matches!(args.first(), Some(Value::Func(a)) if a.trim() == "0deg");
+                    || raw.first().and_then(|a| parse_angle(a)).is_some_and(|a| a == 0.0);
                 if !zero {
                     t.unsupported = true;
                 }
@@ -1220,7 +1251,44 @@ fn parse_transform(values: &[Value], fs: f32, env: &Env) -> Option<Transform> {
         }
         any = true;
     }
+    if !t.m.iter().chain(&t.cross).all(|v| v.is_finite()) {
+        return None;
+    }
+    t.sx = t.m[0];
+    t.sy = t.m[3];
     any.then_some(t)
+}
+
+/// A CSS `<angle>` in radians (`deg`, `rad`, `grad`, `turn`; a bare `0`).
+fn parse_angle(a: &str) -> Option<f32> {
+    let a = a.trim().to_ascii_lowercase();
+    let (num, k) = if let Some(n) = a.strip_suffix("deg") {
+        (n, std::f32::consts::PI / 180.0)
+    } else if let Some(n) = a.strip_suffix("grad") {
+        (n, std::f32::consts::PI / 200.0)
+    } else if let Some(n) = a.strip_suffix("rad") {
+        (n, 1.0)
+    } else if let Some(n) = a.strip_suffix("turn") {
+        (n, std::f32::consts::TAU)
+    } else {
+        (a.as_str(), 0.0)
+    };
+    let v: f32 = num.parse().ok()?;
+    if k == 0.0 {
+        return (v == 0.0).then_some(0.0);
+    }
+    Some(v * k)
+}
+
+/// A [`Dim`] from its px and percent parts.
+fn dim_from(px: f32, pct: f32) -> Dim {
+    if pct == 0.0 {
+        Dim::Px(px)
+    } else if px == 0.0 {
+        Dim::Pct(pct)
+    } else {
+        Dim::Calc(px, pct)
+    }
 }
 
 /// `(px, percent)` parts of a [`Dim`].
@@ -2021,6 +2089,38 @@ mod tests {
     }
 
     #[test]
+    fn rotate_skew_and_matrix_compose() {
+        let (d, m) = styled(
+            "<div id=a style='transform: rotate(0.25turn) translate(10px, 0)'></div>\
+             <div id=b style='transform: skewX(45deg)'></div>\
+             <div id=c style='transform: matrix(1, 0.5, -0.5, 1, 3, 4)'></div>\
+             <div id=d style='transform: rotate(90deg) translateY(50%)'></div>\
+             <div id=e style='transform: rotate(12furlongs)'></div>",
+        );
+        let tf = |id: &str| {
+            let n = (0..d.nodes.len() as u32)
+                .map(NodeId)
+                .find(|&n| d.element(n).and_then(|e| e.id()) == Some(id))
+                .unwrap_or_else(|| panic!("#{id}"));
+            m.get(n).and_then(|s| s.transform)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let a = tf("a").unwrap_or_else(|| panic!("a"));
+        // the translate is rotated: (10, 0) → (0, 10)
+        let [_, _, _, _, e, f] = a.matrix(100.0, 50.0);
+        assert!(near(e, 0.0) && near(f, 10.0), "{e} {f}");
+        let b = tf("b").unwrap_or_else(|| panic!("b"));
+        assert!(near(b.m[2], 1.0) && near(b.m[1], 0.0) && b.is_general());
+        let c = tf("c").unwrap_or_else(|| panic!("c"));
+        assert_eq!(c.matrix(10.0, 10.0), [1.0, 0.5, -0.5, 1.0, 3.0, 4.0]);
+        // translateY(50%) of the height, rotated onto the x axis
+        let dd = tf("d").unwrap_or_else(|| panic!("d"));
+        let [_, _, _, _, e, f] = dd.matrix(100.0, 40.0);
+        assert!(near(e, -20.0) && near(f, 0.0), "{e} {f}");
+        assert!(tf("e").is_none(), "bad angle ignores the declaration");
+    }
+
+    #[test]
     fn opacity_transform_and_stacking_context() {
         let (d, m) = styled(
             "<div id=a style='opacity:40%'><p id=b>x</p></div>\
@@ -2042,7 +2142,10 @@ mod tests {
         // the later translate is scaled by the earlier scale
         assert_eq!((t.tx, t.ty, t.sx, t.sy), (Dim::Calc(6.0, -50.0), Dim::Px(48.0), 1.5, 1.5));
         assert!(!t.unsupported);
-        assert!(st("e").transform.is_some_and(|t| t.unsupported));
+        let e = st("e").transform.unwrap_or_else(|| panic!("rotate"));
+        assert!(!e.unsupported && e.is_general());
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(e.m.iter().zip([h, h, -h, h]).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", e.m);
         assert!(st("f").transform.is_none());
         assert!(st("j").transform.is_none(), "invalid value ignored");
         for (id, ctx) in [

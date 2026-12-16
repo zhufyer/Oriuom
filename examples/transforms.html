@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Oriuom transforms</title>
+<style>
+body { margin: 0; padding: 24px; font: 16px sans-serif; background: #f4f6fa; color: #1b2330; }
+h1 { font-size: 24px; margin: 0 0 20px; }
+.row { display: flex; gap: 48px; margin-bottom: 56px; padding-left: 24px; }
+.cell { width: 150px; }
+.card { width: 110px; height: 110px; background: #2f6fde; color: #fff; border: 3px solid #13305f;
+        display: flex; align-items: center; justify-content: center; font-weight: bold; }
+.label { margin-top: 28px; font-size: 13px; color: #556; }
+.r15 { transform: rotate(15deg); }
+.r45 { transform: rotate(45deg); background: #e0533d; border-color: #7a2114; }
+.r90 { transform: rotate(-90deg); background: #31a36b; border-color: #165236; }
+.sx { transform: skewX(-20deg); background: #8a4fd8; border-color: #3f1d70; }
+.sy { transform: skewY(15deg); background: #e5a823; border-color: #7a5608; }
+.mx { transform: matrix(0.9, 0.3, -0.4, 0.9, 10, 0); background: #1f9bb0; border-color: #0b4a55; }
+.combo { transform: translateX(10px) rotate(-30deg) scale(0.8); background: #d8437e; border-color: #6d1a3b; }
+.half { opacity: 0.6; transform: rotate(30deg); background: #444; border-color: #000; }
+.banner { width: 420px; padding: 10px 16px; background: #1b2330; color: #ffd75e; font-size: 20px;
+          transform: rotate(-3deg); margin-left: 40px; }
+</style></head>
+<body>
+<h1>CSS 2-D transforms: rotate, skew, matrix</h1>
+<div class="row">
+  <div class="cell"><div class="card r15">15deg</div><div class="label">rotate(15deg)</div></div>
+  <div class="cell"><div class="card r45">45deg</div><div class="label">rotate(45deg)</div></div>
+  <div class="cell"><div class="card r90">-90deg</div><div class="label">rotate(-90deg)</div></div>
+  <div class="cell"><div class="card half">a 60%</div><div class="label">opacity + rotate(30deg)</div></div>
+</div>
+<div class="row">
+  <div class="cell"><div class="card sx">skewX</div><div class="label">skewX(-20deg)</div></div>
+  <div class="cell"><div class="card sy">skewY</div><div class="label">skewY(15deg)</div></div>
+  <div class="cell"><div class="card mx">matrix</div><div class="label">matrix(.9,.3,-.4,.9,10,0)</div></div>
+  <div class="cell"><div class="card combo">combo</div><div class="label">translate rotate scale</div></div>
+</div>
+<div class="banner">Rotated text stays crisp and antialiased</div>
+</body></html>

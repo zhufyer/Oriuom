@@ -4,6 +4,16 @@ All notable changes to Oriuom and the Alnilam engine. Versions follow
 [Semantic Versioning](https://semver.org/); while the version is `0.x`, any release
 may contain breaking changes.
 
+## [Unreleased] — Sprint 6 (in progress, branch `sprint-6`)
+
+### Added
+- **2-D transforms are drawn in full**: `rotate()`, `skew()`, `skewX()`, `skewY()` and the general
+  `matrix()` now paint (previously only translate/scale did). Transforms compose as a full affine
+  matrix about the 50% 50% origin; a rotated/skewed stacking context is rasterized offscreen and
+  resampled with bilinear filtering (antialiased edges, nested opacity and clips work inside).
+  Angles accept `deg`, `rad`, `grad`, `turn`. Example: `examples/transforms.html`
+  (`screenshots/v0.6.0/transforms.png`).
+
 ## [0.5.0] — unreleased · Sprint 5 — "modern layout"
 
 Engine **Alnilam 0.5.0**, browser **Oriuom 0.5.0**. Sprint complete on branch `sprint-5`
