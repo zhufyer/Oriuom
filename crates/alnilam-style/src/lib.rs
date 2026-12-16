@@ -14,6 +14,9 @@ use std::sync::Arc;
 use alnilam_css::{parse_stylesheet, Color, Combinator, Compound, Declaration, MediaEnv, PseudoClass, Rule, Selector, Stylesheet, Unit, Value};
 use alnilam_dom::{Document, ElementData, NodeData, NodeId};
 
+mod grid;
+pub use grid::{Breadth, GridArea, GridContainer, GridLine, GridPlacement, RepeatCount, TrackItem, TrackSize};
+
 pub const UA_CSS: &str = r#"
 html, address, blockquote, body, div, dl, dd, dt, fieldset, form, h1, h2, h3, h4, h5, h6, header, footer, nav,
 main, section, article, aside, hr, ol, ul, p, pre, figure, figcaption, details, summary, legend, center, hgroup, search { display: block }
@@ -73,6 +76,8 @@ pub enum Display {
     ListItem,
     Flex,
     InlineFlex,
+    Grid,
+    InlineGrid,
     Table,
     TableRowGroup,
     TableRow,
@@ -89,6 +94,7 @@ impl Display {
             Display::Block
                 | Display::ListItem
                 | Display::Flex
+                | Display::Grid
                 | Display::Table
                 | Display::TableRowGroup
                 | Display::TableRow
@@ -99,7 +105,11 @@ impl Display {
     /// Atomic inline-level box.
     #[inline]
     pub fn is_atomic_inline(self) -> bool {
-        matches!(self, Display::InlineBlock | Display::InlineFlex)
+        matches!(self, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)
+    }
+    #[inline]
+    pub fn is_grid(self) -> bool {
+        matches!(self, Display::Grid | Display::InlineGrid)
     }
     #[inline]
     pub fn is_flex(self) -> bool {
@@ -189,6 +199,8 @@ pub enum FlexDirection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Justify {
+    /// `normal` / `stretch`: start for flexbox; stretches `auto` tracks in grid.
+    Stretch,
     Start,
     End,
     Center,
@@ -319,6 +331,19 @@ pub struct ComputedStyle {
     pub flex_basis: Option<Dim>,
     pub row_gap: f32,
     pub column_gap: f32,
+    /// `align-content` (grid track distribution).
+    pub align_content: Justify,
+    /// `justify-items` (default `justify-self` of grid items).
+    pub justify_items: Align,
+    /// `justify-self` (None = auto).
+    pub justify_self: Option<Align>,
+    /// Grid container properties (`display: grid` templates); `None` = all initial.
+    pub grid: Option<Arc<GridContainer>>,
+    /// Grid item placement; `None` = all `auto`.
+    pub grid_item: Option<Arc<GridPlacement>>,
+    /// `display: contents`: the element generates no box; flex and grid containers adopt its
+    /// children as their own items (elsewhere it lays out as a box-less block).
+    pub display_contents: bool,
     pub order: i32,
     pub border_spacing: f32,
     pub vars: Option<Vars>,
@@ -370,7 +395,7 @@ impl ComputedStyle {
             overflow_hidden: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
-            justify_content: Justify::Start,
+            justify_content: Justify::Stretch,
             align_items: Align::Stretch,
             align_self: None,
             flex_grow: 0.0,
@@ -378,6 +403,12 @@ impl ComputedStyle {
             flex_basis: None,
             row_gap: 0.0,
             column_gap: 0.0,
+            align_content: Justify::Stretch,
+            justify_items: Align::Stretch,
+            justify_self: None,
+            grid: None,
+            grid_item: None,
+            display_contents: false,
             order: 0,
             border_spacing: 0.0,
             vars: None,
@@ -883,19 +914,37 @@ fn finalize(s: &mut ComputedStyle, parent: &ComputedStyle, e: &ElementData) {
     for i in 0..4 {
         s.border[i] = if s.border_style[i] == BorderStyle::None { 0.0 } else { s.border_spec[i] };
     }
+    if s.display_contents {
+        // no box of its own
+        s.margin = [0.0; 4];
+        s.padding = [0.0; 4];
+        s.border = [0.0; 4];
+        s.background = Color::TRANSPARENT;
+        s.width = None;
+        s.height = None;
+        s.min_width = None;
+        s.min_height = None;
+        s.max_width = None;
+        s.max_height = None;
+        s.position = Position::Static;
+        s.float = Float::None;
+        s.overflow_hidden = false;
+    }
     if s.out_of_flow() || s.float != Float::None {
         // blockification (CSS 2.1 §9.7)
         s.display = match s.display {
             Display::Inline | Display::InlineBlock => Display::Block,
             Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
             d => d,
         };
     }
-    if parent.display.is_flex() {
-        // flex items are blockified
+    if parent.display.is_flex() || parent.display.is_grid() {
+        // flex and grid items are blockified
         s.display = match s.display {
             Display::Inline | Display::InlineBlock => Display::Block,
             Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
             d => d,
         };
     }
@@ -1223,6 +1272,20 @@ pub fn is_pseudo(e: &ElementData) -> bool {
     e.name.starts_with("::")
 }
 
+/// `justify-content` / `align-content` keyword.
+fn content_kw(kw: &str) -> Option<Justify> {
+    Some(match kw {
+        "normal" | "stretch" => Justify::Stretch,
+        "flex-start" | "start" | "left" => Justify::Start,
+        "flex-end" | "end" | "right" => Justify::End,
+        "center" => Justify::Center,
+        "space-between" => Justify::SpaceBetween,
+        "space-around" => Justify::SpaceAround,
+        "space-evenly" => Justify::SpaceEvenly,
+        _ => return None,
+    })
+}
+
 fn align_kw(kw: &str) -> Option<Align> {
     Some(match kw {
         "stretch" | "normal" => Align::Stretch,
@@ -1274,16 +1337,22 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
     }
     let fs = s.font_size;
     let name = d.name.as_str();
+    if name.starts_with("grid-") && grid::apply_grid(s, name, &d.value, fs, env) {
+        return;
+    }
     match name {
         "display" => {
             let kw2 = d.value.get(1).and_then(|v| if let Value::Keyword(k) = v { Some(k.as_str()) } else { None });
+            s.display_contents = kw == "contents" && kw2.is_none();
             s.display = match (kw, kw2) {
-                ("block" | "flow-root" | "grid" | "flow" | "-webkit-box" | "contents" | "ruby", None) => Display::Block,
+                ("block" | "flow-root" | "flow" | "-webkit-box" | "contents" | "ruby", None) => Display::Block,
                 ("block", Some("flex")) | ("flex", None) | ("-webkit-flex", None) | ("-ms-flexbox", None) => Display::Flex,
                 ("inline", Some("flex")) | ("inline-flex", None) | ("-webkit-inline-flex", None) => Display::InlineFlex,
                 ("list-item", _) | ("block", Some("list-item")) => Display::ListItem,
                 ("inline", None) | ("inline", Some("flow")) => Display::Inline,
-                ("inline-block" | "inline-grid" | "inline-table", None) | ("inline", Some("flow-root")) => Display::InlineBlock,
+                ("grid", None) | ("block", Some("grid")) | ("-ms-grid", None) => Display::Grid,
+                ("inline-grid", None) | ("inline", Some("grid")) | ("-ms-inline-grid", None) => Display::InlineGrid,
+                ("inline-block" | "inline-table", None) | ("inline", Some("flow-root")) => Display::InlineBlock,
                 ("table", None) => Display::Table,
                 ("table-row-group" | "table-header-group" | "table-footer-group", None) => Display::TableRowGroup,
                 ("table-row", None) => Display::TableRow,
@@ -1519,17 +1588,14 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             }
         }
         "flex-wrap" => s.flex_wrap = matches!(kw, "wrap" | "wrap-reverse"),
-        "justify-content" => {
-            s.justify_content = match kw {
-                "flex-start" | "start" | "left" | "normal" | "stretch" => Justify::Start,
-                "flex-end" | "end" | "right" => Justify::End,
-                "center" => Justify::Center,
-                "space-between" => Justify::SpaceBetween,
-                "space-around" => Justify::SpaceAround,
-                "space-evenly" => Justify::SpaceEvenly,
-                _ => s.justify_content,
+        "justify-content" => s.justify_content = content_kw(kw).unwrap_or(s.justify_content),
+        "align-content" => s.align_content = content_kw(kw).unwrap_or(s.align_content),
+        "justify-items" => {
+            if let Some(a) = d.value.iter().find_map(|v| if let Value::Keyword(k) = v { align_kw(k) } else { None }) {
+                s.justify_items = a
             }
         }
+        "justify-self" => s.justify_self = if kw == "auto" { None } else { align_kw(kw).or(s.justify_self) },
         "align-items" => {
             if let Some(a) = align_kw(kw) {
                 s.align_items = a

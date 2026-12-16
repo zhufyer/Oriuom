@@ -11,7 +11,7 @@ or the [website](https://zhufyer.github.io/Oriuom/).*
 and paints it, with Persian and right-to-left text as a first-class citizen and a focus on
 low memory use and speed.
 
-> **Status: 0.4.0 is an early engine preview.** It renders real websites to PNG images.
+> **Status: 0.5.0 (in progress) is an early engine preview.** It renders real websites to PNG images.
 > There is no JavaScript and no interactive window yet.
 
 <p>
@@ -20,15 +20,16 @@ low memory use and speed.
   <img alt="license" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-9F8BFF">
 </p>
 
-## Features (0.4.0)
+## Features (0.5.0)
 
 - **Own network stack:** HTTP/1.1 over TLS 1.2/1.3 (rustls), redirects, chunked,
   gzip/deflate/brotli, in-memory cache, charset detection, proxy support.
 - **HTML5** streaming tokenizer and tree builder, arena DOM, preload scanner.
 - **CSS:** external stylesheets, `@import`, `@media`, `@supports`, custom properties
   (`var()`), `calc()`, rich selectors (`:is`, `:not`, `:nth-*`, sibling combinators, attributes).
-- **Layout:** block, inline, inline-block, **flexbox (basic)**, **tables**, **floats**,
-  lists with markers, `white-space`, `vertical-align`.
+- **Layout:** block, inline, inline-block, **flexbox (basic)**, **CSS Grid** (tracks with
+  `fr`/`minmax()`/`repeat(auto-fill|auto-fit)`, named areas and lines, auto-placement incl. `dense`,
+  alignment), `display: contents`, **tables**, **floats**, lists with markers, `white-space`, `vertical-align`.
 - **Persian & RTL:** rustybuzz shaping, ZWNJ, Unicode bidi (UAX #9), Persian list
   numbering, embedded **Vazirmatn** font.
 - **Images:** PNG, JPEG, **WebP** and **SVG** (`<img>` and inline `<svg>`, via resvg), `srcset`/`sizes`; fetched and decoded in parallel.
@@ -37,11 +38,11 @@ low memory use and speed.
 - **Paint:** display list and a parallel software rasterizer to PNG.
 - **Performance:** styling, layout and painting use every CPU core; engine work for a full
   Wikipedia article is about 65–150 ms, the rest is network time.
-- **Safety & quality:** `forbid(unsafe_code)` in every crate, 72 tests, html5lib conformance
+- **Safety & quality:** `forbid(unsafe_code)` in every crate, 85 tests, html5lib conformance
   harness, benchmarks, clippy-clean, CI on Linux/macOS/Windows.
 
 Not yet: JavaScript, interactive window, GPU rendering, AVIF/GIF, SVG text,
-CSS Grid, web fonts, streaming parse.
+web fonts, `subgrid`.
 
 ## Build from source
 
@@ -96,7 +97,8 @@ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warni
 | 0.2 | ✅ | Persian shaping, RTL/bidi, inline-block, selectors, `@media`, images, CI |
 | 0.3 | ✅ | Networking + TLS, external CSS, network images, preload scanner, lists, flexbox, tables, floats, performance |
 | 0.4 | ✅ | SVG & WebP, `srcset`, positioning with containing blocks, `z-index`, `::before`/`::after`, italics |
-| next | ⏭ | CSS Grid, streaming parse, GPU raster (wgpu), compositor thread, real window with scrolling, GIF, web fonts, HTTP/2 |
+| 0.5 | 🚧 | CSS Grid, `display: contents`, streaming parse (in progress) |
+| next | ⏭ | GPU raster (wgpu), compositor thread, real window with scrolling, GIF, web fonts, HTTP/2 |
 | later | | JavaScript & DOM APIs → multi-process sandbox → full web platform → the Oriuom browser product |
 
 Details: [01-roadmap.md](01-roadmap.md) · history: [CHANGELOG.md](../CHANGELOG.md).

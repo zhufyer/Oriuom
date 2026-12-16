@@ -4,6 +4,36 @@ All notable changes to Oriuom and the Alnilam engine. Versions follow
 [Semantic Versioning](https://semver.org/); while the version is `0.x`, any release
 may contain breaking changes.
 
+## [0.5.0] — unreleased (in progress) · Sprint 5 — "modern layout"
+
+Engine **Alnilam 0.5.0**, browser **Oriuom 0.5.0**. Work in progress on branch `sprint-5`;
+this entry grows with each checkpoint.
+
+### Added
+- **CSS Grid Layout** (`display: grid | inline-grid`):
+  - tracks: lengths, percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()`,
+    `fit-content()`, `repeat(N | auto-fill | auto-fit, …)` (empty auto-fit tracks collapse);
+    implicit tracks from `grid-auto-rows` / `grid-auto-columns`
+  - placement: line numbers (negative from the end), `span N`, named areas
+    (`grid-template-areas` + `grid-area: name`), **named lines** (`[content-start] … [content-end]`,
+    with `grid-area: content` resolving to them), `grid-row` / `grid-column` / `grid-area` shorthands
+  - auto-placement with `grid-auto-flow: row | column [dense]` (sparse and dense)
+  - track sizing: intrinsic contributions of single- and multi-span items, growth limits,
+    maximizing, `fr` expansion for definite and indefinite sizes, stretching of `auto` tracks
+  - `gap` / `row-gap` / `column-gap`, `justify-content` / `align-content`, `justify-items` /
+    `justify-self`, `align-items` / `align-self`, `place-*` shorthands, auto margins, RTL
+  - `grid-template` / `grid` shorthands (explicit and `auto-flow` forms)
+- **`display: contents`**: the element generates no box; flex and grid containers adopt its
+  children as items (MDN's page layout relies on it).
+- Building blocks for streaming parsing: an incremental HTML tokenizer
+  (`alnilam_html::StreamTokenizer`), an incremental DOM builder (`alnilam_dom::StreamParser`)
+  and streamed, incrementally content-decoded HTTP bodies (`Client::get_streaming`).
+
+### Changed
+- `justify-content` / `align-content` now keep `normal`/`stretch` distinct from `start`
+  (`Justify::Stretch`); flexbox treats it as `start` as before.
+- The README and the website are English-only; the Persian README moved to `docs/README.fa.md`.
+
 ## [0.4.0] — 2026-12-16 · Sprint 4 — "pictures, layers and decorations"
 
 Engine **Alnilam 0.4.0**, browser **Oriuom 0.4.0**.

@@ -9,6 +9,13 @@ Rendered on 2026-12-16 from the live sites. Pages change over time, so a re-rend
 may look different. Third-party page content belongs to its owners (see
 [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)).
 
+## v0.5.0 — Sprint 5 (CSS Grid) · in progress
+
+| Page | Preview | What changed since v0.4.0 | Notes |
+|---|---|---|---|
+| [MDN — grid-template-columns](https://developer.mozilla.org/en-US/docs/Web/CSS/grid-template-columns) | [<img src="v0.5.0/mdn.png" width="240">](v0.5.0/mdn.png) | **Three-column grid layout** (sidebar, article, table of contents) from named grid lines and `display: contents` | The interactive "Try it" example is a web component (needs JavaScript) |
+| [examples/grid.html](../examples/grid.html) | [<img src="v0.5.0/grid-demo.png" width="240">](v0.5.0/grid-demo.png) | Grid areas, `repeat(auto-fill, minmax())`, spans, negative lines, `place-items` | Local demo page |
+
 ## v0.4.0 — Sprint 4 (SVG & WebP, positioning & z-index, ::before/::after, italics)
 
 | Site | Preview | What changed since v0.3.0 | Notes |

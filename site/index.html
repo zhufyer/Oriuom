@@ -6,15 +6,13 @@
 <title>Oriuom: light on your device, fast on the web</title>
 <meta name="description" content="Oriuom is a new, independent web browser: light on your device, fast, and excellent with Persian and right-to-left languages. Early preview.">
 <meta name="theme-color" content="#0B1026">
-<meta property="og:title" content="Oriuom · سبک برای سیستم، سریع برای وب">
+<meta property="og:title" content="Oriuom: light on your device, fast on the web">
 <meta property="og:description" content="A new web browser: light on your device, fast on the web, and truly at home with Persian.">
 <meta property="og:image" content="https://zhufyer.github.io/Oriuom/assets/brand/oriuom-mark-512.png">
 <meta property="og:url" content="https://zhufyer.github.io/Oriuom/">
 <link rel="icon" type="image/svg+xml" href="assets/brand/oriuom-mark.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
 <style>
-@font-face{font-family:Vazirmatn;src:url(assets/fonts/Vazirmatn-Regular.ttf) format("truetype");font-weight:400;font-display:swap}
-@font-face{font-family:Vazirmatn;src:url(assets/fonts/Vazirmatn-Bold.ttf) format("truetype");font-weight:700;font-display:swap}
 :root{
   --navy:#0B1026;--space:#141A3A;--line:#222A55;--blue:#3D7BFF;--glow:#7FB2FF;
   --violet:#9F8BFF;--white:#F4F6FF;--dust:#8A93B8;--amber:#FFB547;
@@ -26,8 +24,6 @@
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--navy);color:var(--white);font:16px/1.6 var(--sans);-webkit-font-smoothing:antialiased;overflow-x:hidden}
-html[lang=fa] body{font-family:Vazirmatn,var(--sans);line-height:1.9}
-html[lang=en] [lang=fa]:not(html),html[lang=fa] [lang=en]:not(html){display:none!important}
 a{color:var(--glow);text-decoration:none}
 a:hover{text-decoration:underline}
 img{max-width:100%;display:block}
@@ -61,9 +57,7 @@ header.nav{position:sticky;top:0;z-index:10;background:#0B1026cc;backdrop-filter
 .hero{padding:64px 0 40px;text-align:center}
 .hero .mark{width:136px;height:136px;margin:0 auto 18px;filter:drop-shadow(0 0 40px #7FB2FF55)}
 .eyebrow{display:inline-block;font:600 13px/1 var(--mono);letter-spacing:.04em;color:var(--amber);border:1px solid #FFB54755;background:#FFB54712;border-radius:999px;padding:8px 14px;margin-bottom:20px}
-html[lang=fa] .eyebrow{font-family:Vazirmatn,var(--mono);letter-spacing:0}
 h1{font-size:clamp(36px,7vw,68px);line-height:1.08;margin:0 0 14px;letter-spacing:-.02em}
-html[lang=fa] h1{letter-spacing:0;line-height:1.35}
 .grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
 .lead{font-size:clamp(17px,2.4vw,21px);color:#C9D2F2;max-width:720px;margin:0 auto 28px}
 .cta{display:flex;flex-wrap:wrap;gap:12px;justify-content:center}
@@ -75,7 +69,6 @@ html[lang=fa] h1{letter-spacing:0;line-height:1.35}
 /* sections */
 section{padding:72px 0}
 h2{font-size:clamp(28px,4vw,40px);margin:0 0 10px;letter-spacing:-.01em}
-html[lang=fa] h2{letter-spacing:0}
 .sub{color:var(--dust);margin:0 0 36px;max-width:720px}
 .grid{display:grid;gap:18px;grid-template-columns:1fr}
 @media(min-width:640px){.grid.two{grid-template-columns:1fr 1fr}.grid.three{grid-template-columns:1fr 1fr}}
@@ -131,7 +124,6 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:14px;justify-content:space-between;
 .statusbox .icon{background:#FFB5471f;color:var(--amber);flex:none}
 .statusbox h3{margin:2px 0 6px;color:var(--amber)}
 .timeline .ver{font-weight:600;font-size:13px;font-family:inherit}
-html[lang=fa] .tab,html[lang=fa] .tag{font-family:Vazirmatn,var(--mono)}
 .follow{text-align:center;padding:44px 24px}
 .follow h2{margin-bottom:8px}
 .follow p{color:#C2CAE8;max-width:560px;margin:0 auto 22px}
@@ -148,15 +140,14 @@ section{padding:56px 0}
 
 <header class="nav">
   <div class="wrap">
-    <a class="brand" href="#top"><img src="assets/brand/oriuom-mark.svg" alt=""><span lang="en">Oriuom</span><span lang="fa">اوریوم</span></a>
+    <a class="brand" href="#top"><img src="assets/brand/oriuom-mark.svg" alt="">Oriuom</a>
     <nav>
-      <a href="#what"><span lang="en">What it is</span><span lang="fa">چیست</span></a>
-      <a href="#gallery"><span lang="en">Screenshots</span><span lang="fa">تصاویر</span></a>
-      <a href="#roadmap"><span lang="en">What's next</span><span lang="fa">قدم‌های بعدی</span></a>
-      <a href="#license"><span lang="en">Is it free?</span><span lang="fa">رایگان است؟</span></a>
+      <a href="#what">What it is</a>
+      <a href="#gallery">Screenshots</a>
+      <a href="#roadmap">What's next</a>
+      <a href="#license">Is it free?</a>
     </nav>
     <div class="tools">
-      <button class="btn small" id="langBtn" type="button" aria-label="Switch language / تغییر زبان"><span lang="en">فارسی</span><span lang="fa">English</span></button>
       <a class="btn small" href="https://github.com/zhufyer/Oriuom" aria-label="GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span class="sr">GitHub</span></a>
     </div>
   </div>
@@ -166,12 +157,12 @@ section{padding:56px 0}
   <section class="hero">
     <div class="wrap">
       <img class="mark" src="assets/brand/alnilam-mark.svg" alt="Oriuom star logo">
-      <div class="eyebrow"><span lang="en">Early preview · version 0.3</span><span lang="fa">پیش‌نمایش اولیه · نسخه‌ی ۰٫۳</span></div>
-      <h1><span lang="en">Light on your device.<br><span class="grad">Fast on the web.</span></span><span lang="fa">سبک برای سیستم،<br><span class="grad">سریع برای وب.</span></span></h1>
-      <p class="lead"><span lang="en"><b>Oriuom</b> is a new web browser, made from scratch to be light, fast and truly at home with Persian.</span><span lang="fa"><b>اوریوم</b> یک مرورگر وب تازه است که از صفر ساخته می‌شود تا سبک، سریع و برای زبان فارسی واقعاً خودمانی باشد.</span></p>
+      <div class="eyebrow">Early preview · version 0.5</div>
+      <h1>Light on your device.<br><span class="grad">Fast on the web.</span></h1>
+      <p class="lead"><b>Oriuom</b> is a new web browser, made from scratch to be light, fast and truly at home with Persian.</p>
       <div class="cta">
-        <a class="btn primary" href="https://github.com/zhufyer/Oriuom"><span lang="en">Follow on GitHub</span><span lang="fa">دنبال کردن در گیت‌هاب</span></a>
-        <a class="btn" href="#gallery"><span lang="en">See screenshots</span><span lang="fa">دیدن تصاویر</span></a>
+        <a class="btn primary" href="https://github.com/zhufyer/Oriuom">Follow on GitHub</a>
+        <a class="btn" href="#gallery">See screenshots</a>
       </div>
       <div class="hero-shot">
         <div class="bar"><i></i><i></i><i></i><span>fa.wikipedia.org</span></div>
@@ -183,28 +174,28 @@ section{padding:56px 0}
   <section id="what">
     <div class="wrap grid two" style="align-items:start">
       <div>
-        <h2><span lang="en">What is Oriuom?</span><span lang="fa">اوریوم چیست؟</span></h2>
+        <h2>What is Oriuom?</h2>
       </div>
       <div class="explain">
-        <p lang="en">Oriuom is a web browser, like Chrome or Firefox, but built independently from the ground up, not copied from another browser.</p>
-        <p lang="en">Its goal is simple: open websites quickly, use little of your computer's memory and battery, and show Persian and other right-to-left languages perfectly.</p>
-        <p lang="en">The name comes from the night sky: Orion is the hunter constellation, and Alnilam, the bright star in the middle of his belt, is the name of Oriuom's heart.</p>
-        <p lang="fa">اوریوم یک مرورگر وب است، مثل کروم یا فایرفاکس؛ اما از پایه و به‌صورت مستقل ساخته می‌شود و کپی مرورگر دیگری نیست.</p>
-        <p lang="fa">هدفش ساده است: سایت‌ها را سریع باز کند، حافظه و باتری کمی از دستگاه شما بگیرد و فارسی و دیگر زبان‌های راست‌به‌چپ را بی‌نقص نشان دهد.</p>
-        <p lang="fa">نامش از آسمان شب آمده است: اوریون صورت فلکی شکارچی است و «النیلام»، ستاره‌ی درخشان وسط کمربند او، نام قلب اوریوم است.</p>
+        <p>Oriuom is a web browser, like Chrome or Firefox, but built independently from the ground up, not copied from another browser.</p>
+        <p>Its goal is simple: open websites quickly, use little of your computer's memory and battery, and show Persian and other right-to-left languages perfectly.</p>
+        <p>The name comes from the night sky: Orion is the hunter constellation, and Alnilam, the bright star in the middle of his belt, is the name of Oriuom's heart.</p>
+        
+        
+        
       </div>
     </div>
   </section>
 
   <section id="features" style="padding-top:0">
     <div class="wrap">
-      <h2><span lang="en">Why it's different</span><span lang="fa">چه فرقی دارد؟</span></h2>
-      <p class="sub"><span lang="en">Made for people who want a browser that respects their device and their language.</span><span lang="fa">برای کسانی که مرورگری می‌خواهند که به دستگاه و زبانشان احترام بگذارد.</span></p>
+      <h2>Why it's different</h2>
+      <p class="sub">Made for people who want a browser that respects their device and their language.</p>
       <div class="grid two">
-        <div class="card"><div class="icon">✦</div><h3><span lang="en">Light on your device</span><span lang="fa">سبک روی دستگاه شما</span></h3><p lang="en">Designed to use little memory and battery, so even older laptops stay smooth with many tabs open.</p><p lang="fa">طوری طراحی شده که حافظه و باتری کمی مصرف کند تا حتی لپ‌تاپ‌های قدیمی با تب‌های زیاد هم روان بمانند.</p></div>
-        <div class="card"><div class="icon">⚡</div><h3><span lang="en">Fast</span><span lang="fa">سریع</span></h3><p lang="en">Uses your whole computer to draw pages, so most of the waiting is just the internet itself.</p><p lang="fa">برای نمایش صفحه از تمام توان دستگاه استفاده می‌کند؛ پس بیشتر انتظار فقط مربوط به سرعت اینترنت است.</p></div>
-        <div class="card"><div class="icon">ف</div><h3><span lang="en">Excellent Persian support</span><span lang="fa">پشتیبانی عالی از فارسی</span></h3><p lang="en">Properly joined letters, half-spaces, mixed Persian and English, and true right-to-left pages, with a beautiful Persian font built in.</p><p lang="fa">اتصال درست حروف، نیم‌فاصله، جمله‌های مخلوط فارسی و انگلیسی و صفحه‌های واقعاً راست‌به‌چپ، همراه با فونت زیبای فارسی داخلی.</p></div>
-        <div class="card"><div class="icon">◈</div><h3><span lang="en">Safe and private by design</span><span lang="fa">امن و خصوصی از پایه</span></h3><p lang="en">Built to avoid the kind of mistakes that cause most browser security problems. No tracking, no account needed.</p><p lang="fa">طوری ساخته شده که جلوی خطاهایی را بگیرد که منشأ بیشتر مشکلات امنیتی مرورگرها هستند. بدون ردیابی و بدون نیاز به حساب کاربری.</p></div>
+        <div class="card"><div class="icon">✦</div><h3>Light on your device</h3><p>Designed to use little memory and battery, so even older laptops stay smooth with many tabs open.</p></div>
+        <div class="card"><div class="icon">⚡</div><h3>Fast</h3><p>Uses your whole computer to draw pages, so most of the waiting is just the internet itself.</p></div>
+        <div class="card"><div class="icon">RTL</div><h3>Excellent Persian support</h3><p>Properly joined letters, half-spaces, mixed Persian and English, and true right-to-left pages, with a beautiful Persian font built in.</p></div>
+        <div class="card"><div class="icon">◈</div><h3>Safe and private by design</h3><p>Built to avoid the kind of mistakes that cause most browser security problems. No tracking, no account needed.</p></div>
       </div>
     </div>
   </section>
@@ -212,49 +203,64 @@ section{padding:56px 0}
   <section id="status" style="padding-top:0">
     <div class="wrap">
       <div class="card statusbox"><div class="icon">◐</div><div>
-        <h3><span lang="en">Where things stand</span><span lang="fa">الان کجاییم؟</span></h3>
-        <p lang="en"><b>Early preview: not ready for everyday use yet.</b> For now it can display web pages, and a usable version is on the way.</p>
-        <p lang="fa"><b>پیش‌نمایش اولیه — هنوز برای استفاده‌ی روزمره آماده نیست؛</b> فعلاً صفحات را نمایش می‌دهد و نسخه‌ی قابل‌استفاده در راه است.</p>
+        <h3>Where things stand</h3>
+        <p><b>Early preview: not ready for everyday use yet.</b> For now it can display web pages, and a usable version is on the way.</p>
+        
       </div></div>
+    </div>
+  </section>
+
+  <section id="new" style="padding-top:0">
+    <div class="wrap">
+      <h2>New in version 0.5</h2>
+      <p class="sub">The latest update teaches Oriuom the layout system most modern websites are built with.</p>
+      <div class="grid two">
+        <div class="card"><div class="icon">▦</div><h3>Modern page layouts</h3><p>Support for CSS Grid, the way today's sites arrange headers, sidebars, cards and galleries. Sites like MDN Web Docs now show their real multi-column layout.</p></div>
+      </div>
     </div>
   </section>
 
   <section id="gallery">
     <div class="wrap">
-      <h2><span lang="en">Screenshots</span><span lang="fa">تصاویر</span></h2>
-      <p class="sub"><span lang="en">Real websites, drawn entirely by Oriuom. Tap a picture to enlarge it.</span><span lang="fa">سایت‌های واقعی که تماماً خود اوریوم نمایششان داده است. برای بزرگ‌نمایی روی تصویر بزنید.</span></p>
+      <h2>Screenshots</h2>
+      <p class="sub">Real websites, drawn entirely by Oriuom. Tap a picture to enlarge it.</p>
       <div class="tabs" role="tablist">
-        <button class="tab" role="tab" aria-selected="true" data-p="p4"><span lang="en">Version 0.4</span><span lang="fa">نسخه‌ی ۰٫۴</span></button>
-        <button class="tab" role="tab" aria-selected="false" data-p="p3"><span lang="en">Version 0.3</span><span lang="fa">نسخه‌ی ۰٫۳</span></button>
-        <button class="tab" role="tab" aria-selected="false" data-p="p2"><span lang="en">Version 0.2</span><span lang="fa">نسخه‌ی ۰٫۲</span></button>
-        <button class="tab" role="tab" aria-selected="false" data-p="p1"><span lang="en">Version 0.1</span><span lang="fa">نسخه‌ی ۰٫۱</span></button>
+        <button class="tab" role="tab" aria-selected="true" data-p="p5">Version 0.5</button>
+        <button class="tab" role="tab" aria-selected="false" data-p="p4">Version 0.4</button>
+        <button class="tab" role="tab" aria-selected="false" data-p="p3">Version 0.3</button>
+        <button class="tab" role="tab" aria-selected="false" data-p="p2">Version 0.2</button>
+        <button class="tab" role="tab" aria-selected="false" data-p="p1">Version 0.1</button>
       </div>
-      <div class="panel shots on" id="p4" role="tabpanel">
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-rust-lang.png" alt="Rust website"></div><figcaption><b lang="en">Rust website</b><b lang="fa">وب‌سایت Rust</b><small lang="en">Logo and icons now appear</small><small lang="fa">لوگو و آیکن‌ها حالا دیده می‌شوند</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-en-wikipedia.png" alt="English Wikipedia"></div><figcaption><b lang="en">English Wikipedia</b><b lang="fa">ویکی‌پدیای انگلیسی</b><small lang="en">Wikipedia logo and slanted text now show</small><small lang="fa">لوگوی ویکی‌پدیا و متن کج (ایتالیک) حالا نمایش داده می‌شوند</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-fa-wikipedia-main.png" alt="Persian Wikipedia"></div><figcaption><b lang="en">Persian Wikipedia</b><b lang="fa">ویکی‌پدیای فارسی</b><small lang="en">Home page, with its small icons</small><small lang="fa">صفحه‌ی اصلی، همراه با آیکن‌های کوچک</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-fa-wikipedia.png" alt="Persian Wikipedia"></div><figcaption><b lang="en">Persian Wikipedia</b><b lang="fa">ویکی‌پدیای فارسی</b><small lang="en">An article with pictures</small><small lang="fa">یک مقاله همراه با تصویر</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-python.png" alt="Logo and page top look much better; a few spots still off"></div><figcaption><b>python.org</b><small lang="en">Logo and page top look much better; a few spots still off</small><small lang="fa">لوگو و بالای صفحه خیلی بهتر شده؛ چند جا هنوز درست نیست</small><span class="tag part"><span lang="en">◐ Partly right</span><span lang="fa">◐ تا حدی درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-gnu.png" alt="A website in Persian"></div><figcaption><b>gnu.org</b><small lang="en">A website in Persian</small><small lang="fa">یک سایت به زبان فارسی</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-lite-cnn.png" alt="CNN news"></div><figcaption><b lang="en">CNN news</b><b lang="fa">اخبار CNN</b><small lang="en">Text-only edition</small><small lang="fa">نسخه‌ی متنی</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-hacker-news.png" alt="A news site; some parts still off"></div><figcaption><b>Hacker News</b><small lang="en">A news site; some parts still off</small><small lang="fa">یک سایت خبری؛ بعضی بخش‌ها هنوز درست نیستند</small><span class="tag part"><span lang="en">◐ Partly right</span><span lang="fa">◐ تا حدی درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-info-cern.png" style="object-fit:contain;object-position:top left" alt="The first website"></div><figcaption><b lang="en">The first website</b><b lang="fa">نخستین وب‌سایت جهان</b><small lang="en">info.cern.ch, from 1991</small><small lang="fa">info.cern.ch، از سال ۱۹۹۱</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-example.png" style="object-fit:contain;object-position:top left" alt="A simple sample page"></div><figcaption><b>example.com</b><small lang="en">A simple sample page</small><small lang="fa">یک صفحه‌ی نمونه‌ی ساده</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
+      <div class="panel shots on" id="p5" role="tabpanel">
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v050-mdn.png" alt="MDN Web Docs"></div><figcaption><b>MDN Web Docs</b><small>Three-column page layout built with CSS Grid now appears</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v050-grid-demo.png" alt="CSS Grid demo page"></div><figcaption><b>CSS Grid demo</b><small>Areas, auto-fill cards, spans and alignment</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+      </div>
+      <div class="panel shots" id="p4" role="tabpanel">
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-rust-lang.png" alt="Rust website"></div><figcaption><b>Rust website</b><small>Logo and icons now appear</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-en-wikipedia.png" alt="English Wikipedia"></div><figcaption><b>English Wikipedia</b><small>Wikipedia logo and slanted text now show</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-fa-wikipedia-main.png" alt="Persian Wikipedia"></div><figcaption><b>Persian Wikipedia</b><small>Home page, with its small icons</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-fa-wikipedia.png" alt="Persian Wikipedia"></div><figcaption><b>Persian Wikipedia</b><small>An article with pictures</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-python.png" alt="Logo and page top look much better; a few spots still off"></div><figcaption><b>python.org</b><small>Logo and page top look much better; a few spots still off</small><span class="tag part">◐ Partly right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-gnu.png" alt="A website in Persian"></div><figcaption><b>gnu.org</b><small>A website in Persian</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-lite-cnn.png" alt="CNN news"></div><figcaption><b>CNN news</b><small>Text-only edition</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-hacker-news.png" alt="A news site; some parts still off"></div><figcaption><b>Hacker News</b><small>A news site; some parts still off</small><span class="tag part">◐ Partly right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-info-cern.png" style="object-fit:contain;object-position:top left" alt="The first website"></div><figcaption><b>The first website</b><small>info.cern.ch, from 1991</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v040-example.png" style="object-fit:contain;object-position:top left" alt="A simple sample page"></div><figcaption><b>example.com</b><small>A simple sample page</small><span class="tag good">✓ Looks right</span></figcaption></figure>
       </div>
       <div class="panel shots" id="p3" role="tabpanel">
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-fa-wikipedia-main.png" alt="Persian Wikipedia home page"></div><figcaption><b lang="en">Persian Wikipedia</b><b lang="fa">ویکی‌پدیای فارسی</b><small lang="en">Home page</small><small lang="fa">صفحه‌ی اصلی</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-fa-wikipedia.png" alt="An article on Persian Wikipedia"></div><figcaption><b lang="en">Persian Wikipedia</b><b lang="fa">ویکی‌پدیای فارسی</b><small lang="en">An article with pictures</small><small lang="fa">یک مقاله همراه با تصویر</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-info-cern.png" style="object-fit:contain;object-position:top left" alt="The world's first website"></div><figcaption><b lang="en">The first website</b><b lang="fa">نخستین وب‌سایت جهان</b><small lang="en">info.cern.ch, from 1991</small><small lang="fa">info.cern.ch، از سال ۱۹۹۱</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-gnu.png" alt="gnu.org in Persian"></div><figcaption><b>gnu.org</b><small lang="en">A website in Persian</small><small lang="fa">یک سایت به زبان فارسی</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-lite-cnn.png" alt="CNN news, text edition"></div><figcaption><b lang="en">CNN news</b><b lang="fa">اخبار CNN</b><small lang="en">Text-only edition</small><small lang="fa">نسخه‌ی متنی</small><span class="tag good"><span lang="en">✓ Looks right</span><span lang="fa">✓ درست</span></span></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-hacker-news.png" alt="Hacker News"></div><figcaption><b>Hacker News</b><small lang="en">A news site; some parts still off</small><small lang="fa">یک سایت خبری؛ بعضی بخش‌ها هنوز درست نیستند</small><span class="tag part"><span lang="en">◐ Partly right</span><span lang="fa">◐ تا حدی درست</span></span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-fa-wikipedia-main.png" alt="Persian Wikipedia home page"></div><figcaption><b>Persian Wikipedia</b><small>Home page</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-fa-wikipedia.png" alt="An article on Persian Wikipedia"></div><figcaption><b>Persian Wikipedia</b><small>An article with pictures</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-info-cern.png" style="object-fit:contain;object-position:top left" alt="The world's first website"></div><figcaption><b>The first website</b><small>info.cern.ch, from 1991</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-gnu.png" alt="gnu.org in Persian"></div><figcaption><b>gnu.org</b><small>A website in Persian</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-lite-cnn.png" alt="CNN news, text edition"></div><figcaption><b>CNN news</b><small>Text-only edition</small><span class="tag good">✓ Looks right</span></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v030-hacker-news.png" alt="Hacker News"></div><figcaption><b>Hacker News</b><small>A news site; some parts still off</small><span class="tag part">◐ Partly right</span></figcaption></figure>
       </div>
       <div class="panel shots" id="p2" role="tabpanel">
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v020-rtl.png" alt="Persian sample page"></div><figcaption><b lang="en">Persian sample page</b><b lang="fa">صفحه‌ی نمونه‌ی فارسی</b><small lang="en">First proper Persian text</small><small lang="fa">نخستین متن فارسی درست</small></figcaption></figure>
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v020-fa-nocss.png" alt="Persian Wikipedia, plain version"></div><figcaption><b lang="en">Persian Wikipedia</b><b lang="fa">ویکی‌پدیای فارسی</b><small lang="en">Plain version, before the site's own design</small><small lang="fa">نسخه‌ی ساده، پیش از طراحی خود سایت</small></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v020-rtl.png" alt="Persian sample page"></div><figcaption><b>Persian sample page</b><small>First proper Persian text</small></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v020-fa-nocss.png" alt="Persian Wikipedia, plain version"></div><figcaption><b>Persian Wikipedia</b><small>Plain version, before the site's own design</small></figcaption></figure>
       </div>
       <div class="panel shots" id="p1" role="tabpanel">
-        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v010-hello.png" alt="The very first page Oriuom drew"></div><figcaption><b lang="en">The very first page</b><b lang="fa">نخستین صفحه</b><small lang="en">Where it all started</small><small lang="fa">جایی که همه‌چیز شروع شد</small></figcaption></figure>
+        <figure><div class="thumb"><img loading="lazy" src="assets/shots/v010-hello.png" alt="The very first page Oriuom drew"></div><figcaption><b>The very first page</b><small>Where it all started</small></figcaption></figure>
       </div>
     </div>
   </section>
@@ -262,25 +268,25 @@ section{padding:56px 0}
   <section id="roadmap">
     <div class="wrap grid two" style="align-items:start">
       <div>
-        <h2><span lang="en">What's next</span><span lang="fa">قدم‌های بعدی</span></h2>
-        <p class="sub"><span lang="en">One step at a time, toward a browser you can use every day.</span><span lang="fa">قدم به قدم، به سوی مرورگری برای استفاده‌ی هر روز.</span></p>
+        <h2>What's next</h2>
+        <p class="sub">One step at a time, toward a browser you can use every day.</p>
       </div>
       <ol class="timeline">
-        <li class="done"><span class="dot"></span><span class="ver"><span lang="en">Done</span><span lang="fa">انجام شد</span></span><h3><span lang="en">Showing pages ✓</span><span lang="fa">نمایش صفحات ✓</span></h3><p lang="en">Including Persian, right-to-left text.</p><p lang="fa">از جمله متن فارسی و راست‌به‌چپ.</p></li>
-        <li class="done now"><span class="dot"></span><span class="ver"><span lang="en">Done · we are here</span><span lang="fa">انجام شد · الان اینجاییم</span></span><h3><span lang="en">Opening websites from the internet ✓</span><span lang="fa">باز کردن سایت‌ها از اینترنت ✓</span></h3><p lang="en">Real sites, with their design and pictures.</p><p lang="fa">سایت‌های واقعی، همراه با طراحی و تصاویرشان.</p></li>
-        <li><span class="dot"></span><span class="ver"><span lang="en">Next</span><span lang="fa">بعدی</span></span><h3><span lang="en">A browser window with tabs</span><span lang="fa">پنجره‌ی مرورگر با تب‌ها</span></h3><p lang="en">Click, scroll and keep many pages open.</p><p lang="fa">کلیک، اسکرول و باز نگه داشتن چند صفحه با هم.</p></li>
-        <li><span class="dot"></span><span class="ver"><span lang="en">Then</span><span lang="fa">سپس</span></span><h3><span lang="en">Interactive websites</span><span lang="fa">اجرای سایت‌های تعاملی</span></h3><p lang="en">Logins, online apps, video and more.</p><p lang="fa">ورود به حساب، برنامه‌های آنلاین، ویدیو و بیشتر.</p></li>
-        <li><span class="dot"></span><span class="ver"><span lang="en">Later</span><span lang="fa">بعدتر</span></span><h3><span lang="en">Windows, Mac, Linux and Android</span><span lang="fa">نسخه‌ی ویندوز، مک، لینوکس و اندروید</span></h3><p lang="en">Ready to download and install.</p><p lang="fa">آماده برای دانلود و نصب.</p></li>
+        <li class="done"><span class="dot"></span><span class="ver">Done</span><h3>Showing pages ✓</h3><p>Including Persian, right-to-left text.</p></li>
+        <li class="done now"><span class="dot"></span><span class="ver">Done · we are here</span><h3>Opening websites from the internet ✓</h3><p>Real sites, with their design and pictures.</p></li>
+        <li><span class="dot"></span><span class="ver">Next</span><h3>A browser window with tabs</h3><p>Click, scroll and keep many pages open.</p></li>
+        <li><span class="dot"></span><span class="ver">Then</span><h3>Interactive websites</h3><p>Logins, online apps, video and more.</p></li>
+        <li><span class="dot"></span><span class="ver">Later</span><h3>Windows, Mac, Linux and Android</h3><p>Ready to download and install.</p></li>
       </ol>
     </div>
   </section>
 
   <section id="license">
     <div class="wrap">
-      <h2><span lang="en">Is it free?</span><span lang="fa">رایگان است؟</span></h2>
+      <h2>Is it free?</h2>
       <div class="license" style="margin-top:24px">
-        <div class="card free"><div class="big" style="color:#7EE2A8"><span lang="en">Free for personal use</span><span lang="fa">رایگان برای استفاده‌ی شخصی</span></div><p lang="en">Use it at home, for study or for any non-profit purpose, at no cost.</p><p lang="fa">در خانه، برای یادگیری یا هر کار غیرانتفاعی، بدون هیچ هزینه‌ای استفاده کنید.</p></div>
-        <div class="card paid"><div class="big" style="color:var(--amber)"><span lang="en">Business use needs permission</span><span lang="fa">استفاده‌ی تجاری نیازمند اجازه است</span></div><p lang="en">Companies that want to use Oriuom in a product or service need permission first. <a href="https://github.com/zhufyer/Oriuom/blob/main/COMMERCIAL.md">How to ask →</a></p><p lang="fa">شرکت‌هایی که می‌خواهند از اوریوم در محصول یا خدمات خود استفاده کنند، باید ابتدا اجازه بگیرند. <a href="https://github.com/zhufyer/Oriuom/blob/main/COMMERCIAL.md">نحوه‌ی درخواست ←</a></p></div>
+        <div class="card free"><div class="big" style="color:#7EE2A8">Free for personal use</div><p>Use it at home, for study or for any non-profit purpose, at no cost.</p></div>
+        <div class="card paid"><div class="big" style="color:var(--amber)">Business use needs permission</div><p>Companies that want to use Oriuom in a product or service need permission first. <a href="https://github.com/zhufyer/Oriuom/blob/main/COMMERCIAL.md">How to ask →</a></p></div>
       </div>
     </div>
   </section>
@@ -288,10 +294,10 @@ section{padding:56px 0}
   <section id="follow" style="padding-top:0">
     <div class="wrap">
       <div class="card follow">
-        <h2><span lang="en">Get notified</span><span lang="fa">باخبر شوید</span></h2>
-        <p lang="en">Follow Oriuom on GitHub to hear when the first version you can install is ready.</p>
-        <p lang="fa">اوریوم را در گیت‌هاب دنبال کنید تا وقتی نخستین نسخه‌ی قابل‌نصب آماده شد، باخبر شوید.</p>
-        <a class="btn primary" href="https://github.com/zhufyer/Oriuom"><span lang="en">Follow on GitHub</span><span lang="fa">دنبال کردن در گیت‌هاب</span></a>
+        <h2>Get notified</h2>
+        <p>Follow Oriuom on GitHub to hear when the first version you can install is ready.</p>
+        
+        <a class="btn primary" href="https://github.com/zhufyer/Oriuom">Follow on GitHub</a>
       </div>
     </div>
   </section>
@@ -299,9 +305,9 @@ section{padding:56px 0}
 
 <footer>
   <div class="wrap">
-    <div class="brand" style="font-size:15px"><img src="assets/brand/alnilam-mark.svg" alt="" style="width:26px;height:26px"><span lang="en">Oriuom</span><span lang="fa">اوریوم</span></div>
+    <div class="brand" style="font-size:15px"><img src="assets/brand/alnilam-mark.svg" alt="" style="width:26px;height:26px">Oriuom</div>
     <div dir="ltr">© 2026 zhufyer · <a href="https://github.com/zhufyer/Oriuom">GitHub</a></div>
-    <a class="dev" href="https://github.com/zhufyer/Oriuom/blob/main/docs/DEVELOPERS.md"><span lang="en">For developers</span><span lang="fa">برای برنامه‌نویسان</span></a>
+    <a class="dev" href="https://github.com/zhufyer/Oriuom/blob/main/docs/DEVELOPERS.md">For developers</a>
   </div>
 </footer>
 
@@ -309,13 +315,6 @@ section{padding:56px 0}
 
 <script>
 (function(){
-  var root=document.documentElement, KEY='oriuom-lang';
-  function setLang(l){root.lang=l;root.dir=l==='fa'?'rtl':'ltr';try{localStorage.setItem(KEY,l)}catch(e){}
-    document.title=l==='fa'?'اوریوم: سبک برای سیستم، سریع برای وب':'Oriuom: light on your device, fast on the web';}
-  var saved=null;try{saved=localStorage.getItem(KEY)}catch(e){}
-  var q=new URLSearchParams(location.search).get('lang');
-  setLang(q==='fa'||q==='en'?q:saved||((navigator.language||'').toLowerCase().indexOf('fa')===0?'fa':'en'));
-  document.getElementById('langBtn').addEventListener('click',function(){setLang(root.lang==='fa'?'en':'fa')});
   var tabs=document.querySelectorAll('.tab');
   tabs.forEach(function(t){t.addEventListener('click',function(){
     tabs.forEach(function(x){x.setAttribute('aria-selected',x===t)});

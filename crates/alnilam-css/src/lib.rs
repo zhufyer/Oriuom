@@ -42,6 +42,8 @@ pub enum Unit {
     Percent,
     Vw,
     Vh,
+    /// Flexible grid track fraction (`1fr`).
+    Fr,
 }
 
 /// A linear combination of length units, the result of `calc()`.
@@ -1346,6 +1348,122 @@ pub fn expand_declaration(name: &str, val: &str, important: bool, out: &mut Vec<
                 }
             }
         }
+        "grid-column" | "grid-row" => {
+            let parts = split_slash(&value);
+            let start = parts.first().cloned().unwrap_or_default();
+            let end = match parts.get(1) {
+                Some(e) => e.clone(),
+                None => grid_end_default(&start),
+            };
+            push(out, format!("{name}-start"), start);
+            push(out, format!("{name}-end"), end);
+        }
+        "grid-area" => {
+            // row-start / column-start / row-end / column-end
+            let parts = split_slash(&value);
+            let rs = parts.first().cloned().unwrap_or_default();
+            let cs = parts.get(1).cloned().unwrap_or_else(|| grid_end_default(&rs));
+            let re = parts.get(2).cloned().unwrap_or_else(|| grid_end_default(&rs));
+            let ce = parts.get(3).cloned().unwrap_or_else(|| grid_end_default(&cs));
+            push(out, "grid-row-start".into(), rs);
+            push(out, "grid-column-start".into(), cs);
+            push(out, "grid-row-end".into(), re);
+            push(out, "grid-column-end".into(), ce);
+        }
+        "grid-template" | "grid" => {
+            if let [Value::Keyword(k)] = value.as_slice() {
+                if k == "none" {
+                    for p in ["grid-template-rows", "grid-template-columns", "grid-template-areas"] {
+                        push(out, p.into(), vec![Value::Keyword("none".into())]);
+                    }
+                    return;
+                }
+            }
+            let parts = split_slash(&value);
+            let (rows, cols) = (parts.first().cloned().unwrap_or_default(), parts.get(1).cloned());
+            let is_flow = |v: &[Value]| v.iter().any(|x| matches!(x, Value::Keyword(k) if k == "auto-flow"));
+            if name == "grid" && is_flow(&rows) {
+                // grid: auto-flow [dense] <auto-rows> / <columns>
+                let dense = rows.iter().any(|x| matches!(x, Value::Keyword(k) if k == "dense"));
+                let sizes: Vec<Value> = rows
+                    .iter()
+                    .filter(|x| !matches!(x, Value::Keyword(k) if k == "auto-flow" || k == "dense"))
+                    .cloned()
+                    .collect();
+                let mut flow = vec![Value::Keyword("row".into())];
+                if dense {
+                    flow.push(Value::Keyword("dense".into()));
+                }
+                push(out, "grid-auto-flow".into(), flow);
+                if !sizes.is_empty() {
+                    push(out, "grid-auto-rows".into(), sizes);
+                }
+                if let Some(c) = cols {
+                    push(out, "grid-template-columns".into(), c);
+                }
+                return;
+            }
+            if let Some(c) = cols.as_ref().filter(|c| name == "grid" && is_flow(c)) {
+                let dense = c.iter().any(|x| matches!(x, Value::Keyword(k) if k == "dense"));
+                let sizes: Vec<Value> = c
+                    .iter()
+                    .filter(|x| !matches!(x, Value::Keyword(k) if k == "auto-flow" || k == "dense"))
+                    .cloned()
+                    .collect();
+                let mut flow = vec![Value::Keyword("column".into())];
+                if dense {
+                    flow.push(Value::Keyword("dense".into()));
+                }
+                push(out, "grid-auto-flow".into(), flow);
+                if !sizes.is_empty() {
+                    push(out, "grid-auto-columns".into(), sizes);
+                }
+                push(out, "grid-template-rows".into(), rows);
+                return;
+            }
+            // [ <area-string> <row-size>? ]+ form: strings are areas, a size after a string sizes that row
+            if rows.iter().any(|v| matches!(v, Value::Str(_))) {
+                let mut areas = Vec::new();
+                let mut sizes = Vec::new();
+                let mut last_was_str = false;
+                for v in &rows {
+                    match v {
+                        Value::Str(_) => {
+                            if last_was_str {
+                                sizes.push(Value::Keyword("auto".into()));
+                            }
+                            areas.push(v.clone());
+                            last_was_str = true;
+                        }
+                        Value::Keyword(k) if k.starts_with('[') || k.ends_with(']') => {}
+                        other => {
+                            sizes.push(other.clone());
+                            last_was_str = false;
+                        }
+                    }
+                }
+                if last_was_str {
+                    sizes.push(Value::Keyword("auto".into()));
+                }
+                push(out, "grid-template-areas".into(), areas);
+                push(out, "grid-template-rows".into(), sizes);
+            } else {
+                push(out, "grid-template-rows".into(), rows);
+                push(out, "grid-template-areas".into(), vec![Value::Keyword("none".into())]);
+            }
+            push(out, "grid-template-columns".into(), cols.unwrap_or_else(|| vec![Value::Keyword("none".into())]));
+        }
+        "place-items" | "place-self" | "place-content" => {
+            let kind = &name[6..];
+            let parts: Vec<&Value> = value
+                .iter()
+                .filter(|v| !matches!(v, Value::Keyword(k) if k == "safe" || k == "unsafe"))
+                .collect();
+            let a = parts.first().map(|v| (*v).clone()).unwrap_or_else(|| value[0].clone());
+            let j = parts.get(1).map(|v| (*v).clone()).unwrap_or_else(|| a.clone());
+            push(out, format!("align-{kind}"), vec![a]);
+            push(out, format!("justify-{kind}"), vec![j]);
+        }
         "inset" => {
             for (side, x) in SIDES.iter().zip(four(&value)) {
                 push(out, (*side).to_owned(), vec![x]);
@@ -1362,6 +1480,31 @@ pub fn expand_declaration(name: &str, val: &str, important: bool, out: &mut Vec<
         "min-block-size" => push(out, "min-height".into(), value),
         "max-block-size" => push(out, "max-height".into(), value),
         _ => push(out, name.to_owned(), value),
+    }
+}
+
+/// Split component values at top-level `/` tokens (`grid-area: 1 / 2 / 3`).
+fn split_slash(value: &[Value]) -> Vec<Vec<Value>> {
+    let mut parts = vec![Vec::new()];
+    for v in value {
+        match v {
+            Value::Keyword(k) if k == "/" => parts.push(Vec::new()),
+            v => {
+                if let Some(last) = parts.last_mut() {
+                    last.push(v.clone());
+                }
+            }
+        }
+    }
+    parts
+}
+
+/// The omitted end line of `grid-row`/`grid-column`/`grid-area`: the same area name when the start
+/// is a single custom identifier, otherwise `auto` (CSS Grid §8.4).
+fn grid_end_default(start: &[Value]) -> Vec<Value> {
+    match start {
+        [Value::Keyword(k)] if k != "auto" && k != "span" => vec![Value::Keyword(k.clone())],
+        _ => vec![Value::Keyword("auto".into())],
     }
 }
 
@@ -1664,7 +1807,8 @@ pub fn parse_value(t: &str) -> Option<Value> {
             "cm" => Value::Length(n * 96.0 / 2.54, Unit::Px),
             "mm" => Value::Length(n * 96.0 / 25.4, Unit::Px),
             "q" => Value::Length(n * 96.0 / 101.6, Unit::Px),
-            "s" | "ms" | "deg" | "rad" | "turn" | "fr" | "dpi" | "dppx" | "x" => Value::Number(n),
+            "fr" => Value::Length(n, Unit::Fr),
+            "s" | "ms" | "deg" | "rad" | "turn" | "dpi" | "dppx" | "x" => Value::Number(n),
             _ => return None,
         });
     }

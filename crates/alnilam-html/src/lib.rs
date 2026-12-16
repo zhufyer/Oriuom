@@ -200,6 +200,71 @@ impl<'a> Iterator for Tokenizer<'a> {
     }
 }
 
+/// Incremental tokenizer for documents that arrive in pieces (network streaming).
+///
+/// Bytes are appended with [`StreamTokenizer::feed`]; [`StreamTokenizer::drain`] emits every token that
+/// is known to be complete. A token that runs into the end of the buffered input (an unterminated tag,
+/// comment, raw-text element, or a text run that may continue) is held back and re-scanned after the
+/// next feed, so the token stream is identical to tokenizing the whole document at once.
+#[derive(Debug, Default)]
+pub struct StreamTokenizer {
+    buf: String,
+    pos: usize,
+    raw: Option<(&'static str, bool)>,
+}
+
+/// Consumed input is dropped from the buffer once it exceeds this many bytes.
+const COMPACT_AT: usize = 64 * 1024;
+/// Input needed after a `<` to classify it (`<!--`, `</x`, `<!doctype`).
+const LOOKAHEAD: usize = 10;
+
+impl StreamTokenizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append decoded input.
+    pub fn feed(&mut self, text: &str) {
+        if self.pos >= COMPACT_AT {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.buf.push_str(text);
+    }
+
+    /// Bytes buffered but not yet tokenized.
+    pub fn pending(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    /// Emit complete tokens to `out`. With `eof` set, everything left is flushed.
+    pub fn drain(&mut self, eof: bool, out: &mut dyn FnMut(Token)) {
+        let len = self.buf.len();
+        let mut t = Tokenizer {
+            src: &self.buf,
+            pos: self.pos,
+            raw: self.raw,
+        };
+        loop {
+            let (pos, raw) = (t.pos, t.raw);
+            if !eof && t.raw.is_none() && len - pos < LOOKAHEAD && self.buf.as_bytes().get(pos) == Some(&b'<') {
+                // too little input to tell a tag, end tag, comment or literal `<` apart
+                break;
+            }
+            let Some(tok) = t.next() else { break };
+            if !eof && t.pos >= len {
+                // may continue in the next chunk: rescan it later
+                t.pos = pos;
+                t.raw = raw;
+                break;
+            }
+            out(tok);
+        }
+        self.pos = t.pos;
+        self.raw = t.raw;
+    }
+}
+
 #[inline]
 fn memchr_lt(h: &[u8]) -> Option<usize> {
     h.iter().position(|&c| c == b'<')
@@ -326,6 +391,44 @@ mod tests {
     fn lone_lt() {
         let t = tokenize("1 < 2");
         assert_eq!(t.concat_text(), "1 < 2");
+    }
+
+    /// Feeding a document in pieces of every size yields exactly the tokens of a one-shot pass.
+    #[test]
+    fn stream_matches_one_shot() {
+        let doc = "<!DOCTYPE html><html><head><title>A &amp; B</title><style>p>b{x:1}</style>\
+                   <link rel=stylesheet href='a.css'></head><body><!-- c -- c --><p class=\"x y\">Hi &copy; \
+                   \u{0633}\u{0644}\u{0627}\u{0645} 1 < 2<script>if(a</b){}</script><img src=x.png alt='a>b'></body></html>";
+        let whole = tokenize(doc);
+        for step in [1, 2, 3, 5, 7, 16, 64] {
+            let mut st = StreamTokenizer::new();
+            let mut got = Vec::new();
+            let mut rest = doc;
+            while !rest.is_empty() {
+                let mut k = step.min(rest.len());
+                while !rest.is_char_boundary(k) {
+                    k += 1;
+                }
+                st.feed(&rest[..k]);
+                rest = &rest[k..];
+                st.drain(false, &mut |t| got.push(t));
+            }
+            st.drain(true, &mut |t| got.push(t));
+            // adjacent text tokens may be split differently; compare with text merged
+            assert_eq!(merge_text(got), merge_text(whole.clone()), "step {step}");
+        }
+    }
+
+    fn merge_text(v: Vec<Token>) -> Vec<Token> {
+        let mut out: Vec<Token> = Vec::new();
+        for t in v {
+            if let (Some(Token::Text(a)), Token::Text(b)) = (out.last_mut(), &t) {
+                a.push_str(b);
+                continue;
+            }
+            out.push(t);
+        }
+        out
     }
 
     trait Concat {

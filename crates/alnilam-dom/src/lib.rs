@@ -4,7 +4,7 @@
 //! no `Rc`, no `RefCell`, cache-friendly traversal, freed in one go.
 #![forbid(unsafe_code)]
 
-use alnilam_html::{Token, Tokenizer};
+use alnilam_html::{StreamTokenizer, Token, Tokenizer};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
@@ -192,6 +192,55 @@ impl Document {
         for &c in &self.get(id).children {
             self.dump_rec(c, d + 1, s);
         }
+    }
+}
+
+/// Incremental parser: builds the DOM while the document is still arriving.
+///
+/// Every start tag is reported to the caller's hook the moment it is tokenized, which is how the
+/// engine discovers stylesheets and images to fetch before the rest of the HTML has been received.
+#[derive(Default)]
+pub struct StreamParser {
+    tok: StreamTokenizer,
+    b: Option<Builder>,
+}
+
+/// Called with the tag name and attributes of each start tag as it is parsed.
+pub type StartTagHook<'h> = dyn FnMut(&str, &[(String, String)]) + 'h;
+
+impl StreamParser {
+    pub fn new() -> Self {
+        StreamParser {
+            tok: StreamTokenizer::new(),
+            b: Some(Builder::new()),
+        }
+    }
+
+    fn pump(&mut self, eof: bool, hook: &mut StartTagHook<'_>) {
+        let b = self.b.get_or_insert_with(Builder::new);
+        self.tok.drain(eof, &mut |t| {
+            if let Token::StartTag { name, attrs, .. } = &t {
+                hook(name, attrs);
+            }
+            b.token(t);
+        });
+    }
+
+    /// Parse as much of `text` (the next piece of the decoded document) as is complete.
+    pub fn feed(&mut self, text: &str, hook: &mut StartTagHook<'_>) {
+        self.tok.feed(text);
+        self.pump(false, hook);
+    }
+
+    /// Nodes built so far.
+    pub fn node_count(&self) -> usize {
+        self.b.as_ref().map_or(0, |b| b.doc.nodes.len())
+    }
+
+    /// Flush the remaining input and return the document.
+    pub fn finish(mut self, hook: &mut StartTagHook<'_>) -> Document {
+        self.pump(true, hook);
+        self.b.take().map(|b| b.doc).unwrap_or_else(|| Builder::new().doc)
     }
 }
 
@@ -383,6 +432,26 @@ fn merge_attrs(doc: &mut Document, id: NodeId, attrs: Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_parser_matches_and_reports_tags_early() {
+        let html = "<!doctype html><html><head><link rel=stylesheet href=a.css><title>T</title></head>\
+                    <body><p>one <b>two</b> three<img src=x.png><table><tr><td>c</table></body></html>";
+        let whole = Document::parse(html);
+        let mut p = StreamParser::new();
+        let mut seen: Vec<(String, usize)> = Vec::new();
+        let mut fed = 0;
+        for chunk in html.as_bytes().chunks(9) {
+            let text = std::str::from_utf8(chunk).unwrap_or("");
+            fed += text.len();
+            p.feed(text, &mut |name, _| seen.push((name.to_owned(), fed)));
+        }
+        let doc = p.finish(&mut |name, _| seen.push((name.to_owned(), usize::MAX)));
+        assert_eq!(doc.dump(), whole.dump());
+        let link_at = seen.iter().find(|s| s.0 == "link").map_or(usize::MAX, |s| s.1);
+        assert!(link_at < 80, "stylesheet link reported after {link_at} of {} bytes", html.len());
+        assert!(seen.iter().any(|s| s.0 == "img" && s.1 < html.len()));
+    }
 
     #[test]
     fn implied_structure() {

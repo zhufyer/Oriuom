@@ -23,6 +23,8 @@ use std::sync::Arc;
 use alnilam_css::Color;
 use alnilam_dom::{Document, NodeData, NodeId};
 use alnilam_style::{Align, ComputedStyle, Direction, Display, FlexDirection, Float, Justify, ListStyle, Position, StyleMap, TextAlign, VerticalAlign};
+mod grid;
+
 pub use alnilam_text::{bidi_levels, visual_order, ApproxMetrics, FontMetrics};
 
 /// An immutable string slice into a shared buffer: every word of one inline formatting context
@@ -524,6 +526,24 @@ impl<'a> Ctx<'a> {
         self.styles.get(n)
     }
 
+    /// Children of `n` with `display: contents` elements replaced by their own children (recursively).
+    fn flat_children(&self, n: NodeId) -> std::borrow::Cow<'a, [NodeId]> {
+        let doc = self.doc;
+        let kids = &doc.get(n).children;
+        if !kids.iter().any(|&c| self.style(c).is_some_and(|s| s.display_contents)) {
+            return std::borrow::Cow::Borrowed(kids.as_slice());
+        }
+        let mut out = Vec::with_capacity(kids.len());
+        for &c in kids {
+            if self.style(c).is_some_and(|s| s.display_contents && s.display != Display::None) && doc.element(c).is_some() {
+                out.extend(self.flat_children(c).iter().copied());
+            } else {
+                out.push(c);
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     /// In-flow block-level box?
     fn is_block(&self, n: NodeId) -> bool {
         self.style(n).is_some_and(|s| s.display.is_block_level() && !s.out_of_flow()) && !matches!(self.doc.get(n).data, NodeData::Text(_))
@@ -540,7 +560,14 @@ impl<'a> Ctx<'a> {
             || s.out_of_flow()
             || matches!(
                 s.display,
-                Display::Flex | Display::InlineFlex | Display::InlineBlock | Display::Table | Display::TableCell | Display::TableCaption
+                Display::Flex
+                    | Display::InlineFlex
+                    | Display::Grid
+                    | Display::InlineGrid
+                    | Display::InlineBlock
+                    | Display::Table
+                    | Display::TableCell
+                    | Display::TableCaption
             )
     }
 
@@ -803,6 +830,9 @@ impl<'a> Ctx<'a> {
             cursor += rh;
         } else if s.display.is_flex() {
             let h = self.flex(n, s, content_x, content_y, content_w);
+            cursor += h;
+        } else if s.display.is_grid() {
+            let h = self.grid(n, s, content_x, content_y, content_w);
             cursor += h;
         } else if s.display == Display::Table {
             let h = self.table(n, s, content_x, content_y, content_w);
@@ -1200,6 +1230,10 @@ impl<'a> Ctx<'a> {
                         let w = if s.box_sizing_border { w } else { w + extra };
                         return w + margins;
                     }
+                }
+                if s.display.is_grid() {
+                    let inner = Self::clamp_w(s, self.grid_max_content(n, s), 0.0);
+                    return inner + extra + margins;
                 }
                 let kids = &self.doc.get(n).children;
                 let flex_row = s.display.is_flex() && matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
@@ -1871,7 +1905,7 @@ impl<'a> Ctx<'a> {
         let column = matches!(s.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse);
         let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
         let mut items: Vec<FlexItem> = Vec::new();
-        let kids = &doc.get(n).children;
+        let kids = self.flat_children(n);
         let mut i = 0;
         while i < kids.len() {
             let c = kids[i];
@@ -2045,7 +2079,7 @@ impl<'a> Ctx<'a> {
             };
             let k = line.len() as f32;
             let (mut pos, between) = match s.justify_content {
-                Justify::Start => (0.0, 0.0),
+                Justify::Start | Justify::Stretch => (0.0, 0.0),
                 Justify::End => (free, 0.0),
                 Justify::Center => (free / 2.0, 0.0),
                 Justify::SpaceBetween if k > 1.0 => (0.0, free / (k - 1.0)),
@@ -2166,7 +2200,7 @@ impl<'a> Ctx<'a> {
             if free > 0.0 {
                 let k = items.len().max(1) as f32;
                 let (first, between) = match s.justify_content {
-                    Justify::Start => (0.0, 0.0),
+                    Justify::Start | Justify::Stretch => (0.0, 0.0),
                     Justify::End => (free, 0.0),
                     Justify::Center => (free / 2.0, 0.0),
                     Justify::SpaceBetween if k > 1.0 => (0.0, free / (k - 1.0)),
