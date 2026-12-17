@@ -21,6 +21,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use encoding_rs;
 pub use url::Url;
 
 /// Default `User-Agent`.
@@ -469,6 +470,113 @@ impl Client {
         Ok((u.scheme().to_owned(), host, port))
     }
 
+    /// [`Client::request`] with an observer. The stale-connection retry only happens when nothing was
+    /// observed yet, so an observer never sees a response twice.
+    fn request_with(&self, u: &Url, obs: &mut StreamState<'_>) -> Result<RawResponse, NetError> {
+        let scheme = u.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(NetError::UnsupportedScheme(scheme.to_owned()));
+        }
+        let key = Self::origin(u)?;
+        let pooled = self.pool.lock().ok().and_then(|mut p| p.get_mut(&key).and_then(|v| v.pop()));
+        if let Some(conn) = pooled {
+            match self.exchange_with(conn, u, &key, obs) {
+                Ok(r) => return Ok(r),
+                Err(e) if obs.started => return Err(e),
+                Err(_) => {} // stale keep-alive connection: retry on a fresh one
+            }
+        }
+        let conn = self.connect(u, &key)?;
+        self.exchange_with(conn, u, &key, obs)
+    }
+
+    /// GET with redirects and content decoding, delivering the final response's decoded body to `sink`
+    /// piece by piece **while it downloads** (used for streaming HTML parsing). The complete response is
+    /// returned (and cached) at the end, exactly like [`Client::get_url`].
+    pub fn get_streaming(&self, url: &Url, sink: &mut dyn BodySink) -> Result<Arc<Response>, NetError> {
+        let key = cache_key(url);
+        if self.options.cache {
+            if let Some(hit) = self.cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+                let mut r = (*hit).clone();
+                r.from_cache = true;
+                r.elapsed = Duration::ZERO;
+                sink.head(&r.url, r.status, &r.headers);
+                sink.data(&r.body);
+                return Ok(Arc::new(r));
+            }
+        }
+        if url.scheme() == "file" {
+            let r = self.get_url(url)?;
+            sink.head(&r.url, r.status, &r.headers);
+            sink.data(&r.body);
+            return Ok(r);
+        }
+        let start = Instant::now();
+        let mut cur = url.clone();
+        let mut redirects = 0;
+        loop {
+            let mut st = StreamState {
+                sink: &mut *sink,
+                url: cur.clone(),
+                decoder: None,
+                decoded: Vec::new(),
+                max: self.options.max_body,
+                started: false,
+            };
+            let raw = self.request_with(&cur, &mut st)?;
+            let (decoder, mut decoded, max) = (st.decoder.take(), std::mem::take(&mut st.decoded), st.max);
+            if matches!(raw.status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = raw.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| v.clone()) {
+                    redirects += 1;
+                    if redirects > MAX_REDIRECTS {
+                        return Err(NetError::TooManyRedirects);
+                    }
+                    cur = cur.join(loc.trim()).map_err(|e| NetError::InvalidUrl(format!("{loc}: {e}")))?;
+                    continue;
+                }
+            }
+            match decoder {
+                Some(Ok(d)) => {
+                    let tail = d.finish()?;
+                    if !tail.is_empty() {
+                        sink.data(&tail);
+                        decoded.extend_from_slice(&tail);
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+            if decoded.len() > max {
+                return Err(NetError::TooLarge);
+            }
+            let wire_bytes = raw.body.len();
+            let resp = Arc::new(Response {
+                url: cur,
+                status: raw.status,
+                headers: raw.headers,
+                body: decoded,
+                wire_bytes,
+                redirects,
+                from_cache: false,
+                elapsed: start.elapsed(),
+            });
+            self.store(&key, &resp);
+            return Ok(resp);
+        }
+    }
+
+    fn store(&self, key: &str, resp: &Arc<Response>) {
+        let cacheable = self.options.cache && resp.status == 200 && !resp.header("cache-control").is_some_and(|c| c.to_ascii_lowercase().contains("no-store"));
+        if cacheable {
+            if let Ok(mut c) = self.cache.lock() {
+                c.insert(key.to_owned(), Arc::clone(resp));
+                if resp.redirects > 0 {
+                    c.insert(cache_key(&resp.url), Arc::clone(resp));
+                }
+            }
+        }
+    }
+
     /// One request/response exchange (no redirect handling). Retries once on a stale pooled connection.
     fn request(&self, u: &Url) -> Result<RawResponse, NetError> {
         let scheme = u.scheme();
@@ -487,7 +595,11 @@ impl Client {
         self.exchange(conn, u, &key)
     }
 
-    fn exchange(&self, mut conn: Conn, u: &Url, key: &OriginKey) -> Result<RawResponse, NetError> {
+    fn exchange(&self, conn: Conn, u: &Url, key: &OriginKey) -> Result<RawResponse, NetError> {
+        self.exchange_with(conn, u, key, &mut NoObserver)
+    }
+
+    fn exchange_with(&self, mut conn: Conn, u: &Url, key: &OriginKey, obs: &mut dyn Observer) -> Result<RawResponse, NetError> {
         let proxy = self.proxy.for_url(u);
         let plain_via_proxy = u.scheme() == "http" && proxy.is_some();
         let target = if plain_via_proxy {
@@ -516,7 +628,7 @@ impl Client {
         req.push_str("\r\n");
         conn.get_mut().write_all(req.as_bytes())?;
         conn.get_mut().flush()?;
-        let raw = read_response(&mut conn, self.options.max_body, false)?;
+        let raw = read_response_with(&mut conn, self.options.max_body, false, obs)?;
         if raw.reusable {
             if let Ok(mut p) = self.pool.lock() {
                 let v = p.entry(key.clone()).or_default();
@@ -633,8 +745,61 @@ fn read_line<R: BufRead>(r: &mut R, budget: &mut usize) -> Result<String, NetErr
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Parse one HTTP/1.x response from `r`. `head_only` skips the body (HEAD requests).
-fn read_response<R: BufRead>(r: &mut R, max_body: usize, head_only: bool) -> Result<RawResponse, NetError> {
+/// Sees a response's head and wire body pieces while it is being read.
+trait Observer {
+    fn head(&mut self, status: u16, headers: &[(String, String)]);
+    fn body(&mut self, piece: &[u8]);
+}
+
+struct NoObserver;
+
+impl Observer for NoObserver {
+    fn head(&mut self, _: u16, _: &[(String, String)]) {}
+    fn body(&mut self, _: &[u8]) {}
+}
+
+/// Streams the decoded body of the final response to a [`BodySink`].
+struct StreamState<'s> {
+    sink: &'s mut dyn BodySink,
+    url: Url,
+    decoder: Option<Result<StreamDecoder, NetError>>,
+    decoded: Vec<u8>,
+    max: usize,
+    started: bool,
+}
+
+impl Observer for StreamState<'_> {
+    fn head(&mut self, status: u16, headers: &[(String, String)]) {
+        self.started = true;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) && headers.iter().any(|(k, _)| k == "location") {
+            return; // a redirect: its body is not the document
+        }
+        let enc = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.to_ascii_lowercase());
+        self.decoder = Some(StreamDecoder::new(enc.as_deref().unwrap_or("")));
+        self.sink.head(&self.url, status, headers);
+    }
+    fn body(&mut self, piece: &[u8]) {
+        if let Some(Ok(d)) = self.decoder.as_mut() {
+            match d.write(piece) {
+                Ok(out) if !out.is_empty() => {
+                    if self.decoded.len() + out.len() <= self.max {
+                        self.sink.data(&out);
+                        self.decoded.extend_from_slice(&out);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.decoder = Some(Err(e)),
+            }
+        }
+    }
+}
+
+/// Body bytes are read in pieces of this size so streaming consumers see them early.
+const BODY_PIECE: usize = 16 * 1024;
+
+/// Parse one HTTP/1.x response from `r` (`head_only` skips the body, for HEAD requests), reporting the head (status, headers) as soon as it is parsed and every body
+/// piece (as received on the wire, before content decoding) as it arrives.
+fn read_response_with<R: BufRead>(r: &mut R, max_body: usize, head_only: bool, obs: &mut dyn Observer) -> Result<RawResponse, NetError> {
     let mut budget = MAX_HEADER_BYTES;
     let (status, version, headers) = loop {
         let line = read_line(r, &mut budget)?;
@@ -667,7 +832,21 @@ fn read_response<R: BufRead>(r: &mut R, max_body: usize, head_only: bool) -> Res
     let chunked = hdr("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let length: Option<usize> = hdr("content-length").and_then(|v| v.trim().parse().ok());
     let no_body = head_only || status == 204 || status == 304;
+    obs.head(status, &headers);
     let mut body = Vec::new();
+    // read `n` bytes in pieces, reporting each
+    let mut read_n = |r: &mut R, body: &mut Vec<u8>, n: usize| -> Result<(), NetError> {
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(BODY_PIECE);
+            let start = body.len();
+            body.resize(start + k, 0);
+            r.read_exact(&mut body[start..])?;
+            obs.body(&body[start..]);
+            left -= k;
+        }
+        Ok(())
+    };
     let reusable;
     if no_body {
         reusable = !conn_close;
@@ -686,9 +865,7 @@ fn read_response<R: BufRead>(r: &mut R, max_body: usize, head_only: bool) -> Res
             if body.len() + size > max_body {
                 return Err(NetError::TooLarge);
             }
-            let start = body.len();
-            body.resize(start + size, 0);
-            r.read_exact(&mut body[start..])?;
+            read_n(r, &mut body, size)?;
             let mut crlf = [0u8; 2];
             r.read_exact(&mut crlf)?;
         }
@@ -697,13 +874,20 @@ fn read_response<R: BufRead>(r: &mut R, max_body: usize, head_only: bool) -> Res
         if len > max_body {
             return Err(NetError::TooLarge);
         }
-        body.resize(len, 0);
-        r.read_exact(&mut body)?;
+        read_n(r, &mut body, len)?;
         reusable = !conn_close;
     } else {
-        r.take(max_body as u64 + 1).read_to_end(&mut body)?;
-        if body.len() > max_body {
-            return Err(NetError::TooLarge);
+        let mut piece = vec![0u8; BODY_PIECE];
+        loop {
+            let k = r.read(&mut piece)?;
+            if k == 0 {
+                break;
+            }
+            if body.len() + k > max_body {
+                return Err(NetError::TooLarge);
+            }
+            body.extend_from_slice(&piece[..k]);
+            obs.body(&piece[..k]);
         }
         reusable = false;
     }
@@ -713,6 +897,102 @@ fn read_response<R: BufRead>(r: &mut R, max_body: usize, head_only: bool) -> Res
         body,
         reusable,
     })
+}
+
+/// Receiver of a streamed response ([`Client::get_streaming`]).
+pub trait BodySink {
+    /// Status and headers of the final (non-redirect) response, before any body data.
+    fn head(&mut self, url: &Url, status: u16, headers: &[(String, String)]);
+    /// The next piece of the content-decoded body.
+    fn data(&mut self, bytes: &[u8]);
+}
+
+/// Incremental `Content-Encoding` decoder (identity, gzip, deflate, br).
+enum StreamDecoder {
+    Identity,
+    Gzip(Box<flate2::write::MultiGzDecoder<Vec<u8>>>),
+    /// deflate: zlib or raw, decided by the first byte
+    Deflate(Option<Box<dyn DeflateSink>>),
+    Brotli(Box<brotli_decompressor::DecompressorWriter<Vec<u8>>>),
+}
+
+/// Object-safe view of the two flate2 deflate writers.
+trait DeflateSink: Write {
+    fn out(&mut self) -> &mut Vec<u8>;
+    fn done(self: Box<Self>) -> io::Result<Vec<u8>>;
+}
+
+impl DeflateSink for flate2::write::ZlibDecoder<Vec<u8>> {
+    fn out(&mut self) -> &mut Vec<u8> {
+        self.get_mut()
+    }
+    fn done(self: Box<Self>) -> io::Result<Vec<u8>> {
+        self.finish()
+    }
+}
+
+impl DeflateSink for flate2::write::DeflateDecoder<Vec<u8>> {
+    fn out(&mut self) -> &mut Vec<u8> {
+        self.get_mut()
+    }
+    fn done(self: Box<Self>) -> io::Result<Vec<u8>> {
+        self.finish()
+    }
+}
+
+impl StreamDecoder {
+    fn new(encodings: &str) -> Result<Self, NetError> {
+        let list: Vec<&str> = encodings.split(',').map(str::trim).filter(|e| !e.is_empty() && *e != "identity").collect();
+        Ok(match list.as_slice() {
+            [] => StreamDecoder::Identity,
+            ["gzip" | "x-gzip"] => StreamDecoder::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Vec::new()))),
+            ["deflate"] => StreamDecoder::Deflate(None),
+            ["br"] => StreamDecoder::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(Vec::new(), 16 * 1024))),
+            _ => return Err(NetError::Protocol(format!("unsupported streamed content-encoding {encodings}"))),
+        })
+    }
+
+    /// Feed wire bytes; returns the newly decoded bytes.
+    fn write(&mut self, data: &[u8]) -> Result<Vec<u8>, NetError> {
+        let err = |e: io::Error| NetError::Protocol(format!("decompression failed: {e}"));
+        Ok(match self {
+            StreamDecoder::Identity => data.to_vec(),
+            StreamDecoder::Gzip(d) => {
+                d.write_all(data).map_err(err)?;
+                std::mem::take(d.get_mut())
+            }
+            StreamDecoder::Deflate(d) => {
+                let sink = d.get_or_insert_with(|| -> Box<dyn DeflateSink> {
+                    // zlib streams start with a CMF byte whose low nibble is 8 (deflate)
+                    if data.first().is_some_and(|b| b & 0x0f == 8) {
+                        Box::new(flate2::write::ZlibDecoder::new(Vec::new()))
+                    } else {
+                        Box::new(flate2::write::DeflateDecoder::new(Vec::new()))
+                    }
+                });
+                sink.write_all(data).map_err(err)?;
+                std::mem::take(sink.out())
+            }
+            StreamDecoder::Brotli(d) => {
+                d.write_all(data).map_err(err)?;
+                std::mem::take(d.get_mut())
+            }
+        })
+    }
+
+    /// End of input: the remaining decoded bytes.
+    fn finish(self) -> Result<Vec<u8>, NetError> {
+        let err = |e: io::Error| NetError::Protocol(format!("decompression failed: {e}"));
+        match self {
+            StreamDecoder::Identity | StreamDecoder::Deflate(None) => Ok(Vec::new()),
+            StreamDecoder::Gzip(d) => d.finish().map_err(err),
+            StreamDecoder::Deflate(Some(d)) => d.done().map_err(err),
+            StreamDecoder::Brotli(mut d) => {
+                d.close().map_err(err)?;
+                Ok(std::mem::take(d.get_mut()))
+            }
+        }
+    }
 }
 
 /// Undo `Content-Encoding` (possibly a comma-separated list, applied in order).
@@ -805,7 +1085,15 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 /// Decode an HTML document: BOM → Content-Type charset → `<meta>` prescan → UTF-8.
 /// Returns the text and the encoding name used.
 pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> (String, &'static str) {
-    let enc = encoding_rs::Encoding::for_bom(bytes)
+    let enc = detect_html_encoding(bytes, content_type);
+    let (text, used, _) = enc.decode(bytes);
+    (text.into_owned(), used.name())
+}
+
+/// Encoding of an HTML document from (a prefix of) its bytes: BOM → Content-Type charset →
+/// `<meta charset>` prescan → UTF-8. Streaming decoders call this on the first 1024 bytes.
+pub fn detect_html_encoding(bytes: &[u8], content_type: Option<&str>) -> &'static encoding_rs::Encoding {
+    encoding_rs::Encoding::for_bom(bytes)
         .map(|(e, _)| e)
         .or_else(|| {
             content_type
@@ -813,9 +1101,7 @@ pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> (String, &'stati
                 .and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes()))
         })
         .or_else(|| sniff_meta_charset(bytes))
-        .unwrap_or(encoding_rs::UTF_8);
-    let (text, used, _) = enc.decode(bytes);
-    (text.into_owned(), used.name())
+        .unwrap_or(encoding_rs::UTF_8)
 }
 
 /// Decode a stylesheet: BOM → Content-Type charset → `@charset "…";` → UTF-8.
@@ -898,8 +1184,127 @@ mod tests {
                 v.extend_from_slice(body);
                 v
             }
+            "/big-gzip" | "/big-br" | "/big-deflate" => {
+                let body = big_body();
+                let (enc, wire) = match path {
+                    "/big-gzip" => ("gzip", gzip(&body)),
+                    "/big-deflate" => {
+                        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                        let _ = e.write_all(&body);
+                        ("deflate", e.finish().unwrap_or_default())
+                    }
+                    _ => {
+                        let mut out = Vec::new();
+                        // brotli test vector: stored (uncompressed) meta-blocks are valid brotli
+                        out.extend(brotli_stored(&body));
+                        ("br", out)
+                    }
+                };
+                // chunked, in 1000-byte chunks
+                let mut v = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
+                for c in wire.chunks(1000) {
+                    v.extend(format!("{:x}\r\n", c.len()).into_bytes());
+                    v.extend_from_slice(c);
+                    v.extend_from_slice(b"\r\n");
+                }
+                v.extend_from_slice(b"0\r\n\r\n");
+                v
+            }
             _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno".to_vec(),
         }
+    }
+
+    fn big_body() -> Vec<u8> {
+        (0..40_000u32).flat_map(|i| format!("<p>{i}</p>").into_bytes()).collect()
+    }
+
+    /// Minimal brotli encoder producing uncompressed meta-blocks (RFC 7932 §9.2), for tests.
+    fn brotli_stored(data: &[u8]) -> Vec<u8> {
+        struct Bits {
+            out: Vec<u8>,
+            acc: u64,
+            n: u32,
+        }
+        impl Bits {
+            fn put(&mut self, v: u64, bits: u32) {
+                self.acc |= v << self.n;
+                self.n += bits;
+                while self.n >= 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc >>= 8;
+                    self.n -= 8;
+                }
+            }
+            fn align(&mut self) {
+                if self.n > 0 {
+                    self.put(0, 8 - self.n);
+                }
+            }
+        }
+        let mut b = Bits { out: Vec::new(), acc: 0, n: 0 };
+        b.put(0, 1); // WBITS = 16
+        for chunk in data.chunks(65_536) {
+            b.put(0, 1); // ISLAST = 0
+            b.put(0, 2); // MNIBBLES = 4
+            b.put((chunk.len() - 1) as u64, 16); // MLEN - 1
+            b.put(1, 1); // ISUNCOMPRESSED
+            b.align();
+            b.out.extend_from_slice(chunk);
+        }
+        b.put(1, 1); // ISLAST
+        b.put(1, 1); // ISLASTEMPTY
+        b.align();
+        b.out
+    }
+
+    struct Collect {
+        head: Option<(u16, String)>,
+        pieces: Vec<Vec<u8>>,
+    }
+
+    impl BodySink for Collect {
+        fn head(&mut self, url: &Url, status: u16, _: &[(String, String)]) {
+            self.head = Some((status, url.path().to_owned()));
+        }
+        fn data(&mut self, bytes: &[u8]) {
+            self.pieces.push(bytes.to_vec());
+        }
+    }
+
+    #[test]
+    fn streaming_body_in_pieces_with_decoding_and_redirect() {
+        let port = serve(handler, 8);
+        let c = local_client();
+        for path in ["/big-gzip", "/big-br", "/big-deflate"] {
+            let mut sink = Collect {
+                head: None,
+                pieces: Vec::new(),
+            };
+            let u = Url::parse(&format!("http://127.0.0.1:{port}{path}")).expect("url");
+            let r = c.get_streaming(&u, &mut sink).expect("stream");
+            let joined: Vec<u8> = sink.pieces.concat();
+            assert_eq!(joined, big_body(), "{path}: streamed bytes equal the body");
+            assert_eq!(r.body, joined);
+            assert!(sink.pieces.len() > 3, "{path}: delivered in {} pieces", sink.pieces.len());
+        }
+        // redirects are followed and only the final response reaches the sink
+        let mut sink = Collect {
+            head: None,
+            pieces: Vec::new(),
+        };
+        let u = Url::parse(&format!("http://127.0.0.1:{port}/redirect")).expect("url");
+        let r = c.get_streaming(&u, &mut sink).expect("stream");
+        assert_eq!(sink.head, Some((200, "/chunked".to_owned())));
+        assert_eq!(sink.pieces.concat(), b"hello, world");
+        assert_eq!(r.redirects, 1);
+        // a cache hit is delivered in one piece
+        let mut sink = Collect {
+            head: None,
+            pieces: Vec::new(),
+        };
+        let r = c.get_streaming(&u, &mut sink).expect("cached");
+        assert!(r.from_cache);
+        assert_eq!(sink.pieces.concat(), b"hello, world");
     }
 
     fn local_client() -> Client {

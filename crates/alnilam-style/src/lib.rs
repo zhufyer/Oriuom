@@ -14,6 +14,9 @@ use std::sync::Arc;
 use alnilam_css::{parse_stylesheet, Color, Combinator, Compound, Declaration, MediaEnv, PseudoClass, Rule, Selector, Stylesheet, Unit, Value};
 use alnilam_dom::{Document, ElementData, NodeData, NodeId};
 
+mod grid;
+pub use grid::{Breadth, GridArea, GridContainer, GridLine, GridPlacement, RepeatCount, TrackItem, TrackSize};
+
 pub const UA_CSS: &str = r#"
 html, address, blockquote, body, div, dl, dd, dt, fieldset, form, h1, h2, h3, h4, h5, h6, header, footer, nav,
 main, section, article, aside, hr, ol, ul, p, pre, figure, figcaption, details, summary, legend, center, hgroup, search { display: block }
@@ -73,6 +76,8 @@ pub enum Display {
     ListItem,
     Flex,
     InlineFlex,
+    Grid,
+    InlineGrid,
     Table,
     TableRowGroup,
     TableRow,
@@ -89,6 +94,7 @@ impl Display {
             Display::Block
                 | Display::ListItem
                 | Display::Flex
+                | Display::Grid
                 | Display::Table
                 | Display::TableRowGroup
                 | Display::TableRow
@@ -99,7 +105,11 @@ impl Display {
     /// Atomic inline-level box.
     #[inline]
     pub fn is_atomic_inline(self) -> bool {
-        matches!(self, Display::InlineBlock | Display::InlineFlex)
+        matches!(self, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)
+    }
+    #[inline]
+    pub fn is_grid(self) -> bool {
+        matches!(self, Display::Grid | Display::InlineGrid)
     }
     #[inline]
     pub fn is_flex(self) -> bool {
@@ -189,6 +199,8 @@ pub enum FlexDirection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Justify {
+    /// `normal` / `stretch`: start for flexbox; stretches `auto` tracks in grid.
+    Stretch,
     Start,
     End,
     Center,
@@ -213,6 +225,30 @@ pub enum Position {
     Absolute,
     Fixed,
     Sticky,
+}
+
+/// A 2-D `transform`, reduced to what the painter can draw: translation and axis-aligned scale.
+/// Functions it cannot draw (rotate, skew, 3-D) still make the element a stacking context and a
+/// containing block; they are recorded in `unsupported`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform {
+    /// Translation; percentages refer to the element's own border box.
+    pub tx: Dim,
+    pub ty: Dim,
+    pub sx: f32,
+    pub sy: f32,
+    /// rotate / skew / perspective / 3-D functions were present (not painted).
+    pub unsupported: bool,
+}
+
+impl Transform {
+    pub const IDENTITY: Transform = Transform {
+        tx: Dim::Px(0.0),
+        ty: Dim::Px(0.0),
+        sx: 1.0,
+        sy: 1.0,
+        unsupported: false,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +343,10 @@ pub struct ComputedStyle {
     pub visible: bool,
     /// `opacity: 0` on this element or an ancestor.
     pub transparent: bool,
+    /// `opacity` of this element (not inherited; the painter composites the whole subtree).
+    pub opacity: f32,
+    /// `transform` (`None` = none).
+    pub transform: Option<Transform>,
     pub overflow_hidden: bool,
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
@@ -319,6 +359,19 @@ pub struct ComputedStyle {
     pub flex_basis: Option<Dim>,
     pub row_gap: f32,
     pub column_gap: f32,
+    /// `align-content` (grid track distribution).
+    pub align_content: Justify,
+    /// `justify-items` (default `justify-self` of grid items).
+    pub justify_items: Align,
+    /// `justify-self` (None = auto).
+    pub justify_self: Option<Align>,
+    /// Grid container properties (`display: grid` templates); `None` = all initial.
+    pub grid: Option<Arc<GridContainer>>,
+    /// Grid item placement; `None` = all `auto`.
+    pub grid_item: Option<Arc<GridPlacement>>,
+    /// `display: contents`: the element generates no box; flex and grid containers adopt its
+    /// children as their own items (elsewhere it lays out as a box-less block).
+    pub display_contents: bool,
     pub order: i32,
     pub border_spacing: f32,
     pub vars: Option<Vars>,
@@ -367,10 +420,12 @@ impl ComputedStyle {
             float: Float::None,
             visible: true,
             transparent: false,
+            opacity: 1.0,
+            transform: None,
             overflow_hidden: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
-            justify_content: Justify::Start,
+            justify_content: Justify::Stretch,
             align_items: Align::Stretch,
             align_self: None,
             flex_grow: 0.0,
@@ -378,6 +433,12 @@ impl ComputedStyle {
             flex_basis: None,
             row_gap: 0.0,
             column_gap: 0.0,
+            align_content: Justify::Stretch,
+            justify_items: Align::Stretch,
+            justify_self: None,
+            grid: None,
+            grid_item: None,
+            display_contents: false,
             order: 0,
             border_spacing: 0.0,
             vars: None,
@@ -435,6 +496,15 @@ impl ComputedStyle {
     #[inline]
     pub fn paints(&self) -> bool {
         self.visible && !self.transparent
+    }
+    /// Does this element establish a stacking context (CSS 2.1 Appendix E, CSS Positioned Layout 3)?
+    /// Positioned with an integer `z-index`; `fixed` and `sticky` always; `opacity < 1`; any `transform`.
+    #[inline]
+    pub fn stacking_context(&self) -> bool {
+        (self.position != Position::Static && self.z_index.is_some())
+            || matches!(self.position, Position::Fixed | Position::Sticky)
+            || self.opacity < 1.0
+            || self.transform.is_some()
     }
 }
 
@@ -796,9 +866,19 @@ impl StyleEngine {
                     // cascade order: normal (by weight/order), normal inline, important, important inline
                     let n_normal = matched.iter().take_while(|m| !m.0).count();
                     let decl = |m: &(bool, u32, u32, u32)| &ix.rules[m.2 as usize].0.declarations[m.3 as usize];
-                    let ordered = matched[..n_normal]
+                    // presentational hints sit between UA rules and author rules
+                    let n_ua = matched[..n_normal].iter().take_while(|m| m.1 >> 24 == 0).count();
+                    let hint_css = presentational_hints(doc, id, e);
+                    let hints = if hint_css.is_empty() {
+                        Vec::new()
+                    } else {
+                        alnilam_css::parse_declarations(&hint_css)
+                    };
+                    let ordered = matched[..n_ua]
                         .iter()
                         .map(decl)
+                        .chain(hints.iter())
+                        .chain(matched[n_ua..n_normal].iter().map(decl))
                         .chain(inline.iter().filter(|d| !d.important))
                         .chain(matched[n_normal..].iter().map(decl))
                         .chain(inline.iter().filter(|d| d.important));
@@ -857,6 +937,133 @@ impl StyleEngine {
     }
 }
 
+/// HTML presentational attributes (`bgcolor`, `width`, `align`, `cellpadding`, …) as CSS text.
+/// They cascade with zero specificity after the UA sheet and before every author rule
+/// (HTML §15.3 "presentational hints").
+fn presentational_hints(doc: &Document, id: NodeId, e: &ElementData) -> String {
+    use std::fmt::Write as _;
+    fn length(v: &str) -> Option<String> {
+        let v = v.trim();
+        let digits = v.trim_end_matches('%').trim_end_matches("px");
+        let n: f32 = digits.trim().parse().ok()?;
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
+        Some(if v.ends_with('%') { format!("{n}%") } else { format!("{n}px") })
+    }
+    fn table_of(doc: &Document, id: NodeId) -> Option<&ElementData> {
+        let mut cur = doc.get(id).parent;
+        while let Some(p) = cur {
+            if let Some(el) = doc.element(p) {
+                if el.name == "table" {
+                    return Some(el);
+                }
+            }
+            cur = doc.get(p).parent;
+        }
+        None
+    }
+    let mut css = String::new();
+    let name = e.name.as_str();
+    let cell = matches!(name, "td" | "th");
+    if matches!(name, "body" | "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot") {
+        if let Some(c) = e.attr("bgcolor") {
+            let c = c.trim();
+            if !c.is_empty() && !c.contains([';', '{', '}']) {
+                let _ = write!(css, "background-color:{c};");
+            }
+        }
+    }
+    if name == "font" {
+        if let Some(c) = e.attr("color") {
+            let c = c.trim();
+            if !c.is_empty() && !c.contains([';', '{', '}']) {
+                let _ = write!(css, "color:{c};");
+            }
+        }
+    }
+    if matches!(name, "table" | "td" | "th" | "col" | "hr") {
+        if let Some(w) = e.attr("width").and_then(length) {
+            let _ = write!(css, "width:{w};");
+        }
+    }
+    if matches!(name, "table" | "tr" | "td" | "th") {
+        if let Some(h) = e.attr("height").and_then(length) {
+            let _ = write!(css, "height:{h};");
+        }
+    }
+    if let Some(a) = e.attr("align") {
+        let a = a.trim().to_ascii_lowercase();
+        if name == "table" || name == "hr" {
+            match a.as_str() {
+                "center" | "middle" => css.push_str("margin-left:auto;margin-right:auto;"),
+                "left" if name == "table" => css.push_str("float:left;"),
+                "right" if name == "table" => css.push_str("float:right;"),
+                _ => {}
+            }
+        } else if matches!(
+            name,
+            "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        ) {
+            let v = match a.as_str() {
+                "center" | "middle" => "center",
+                "left" => "left",
+                "right" => "right",
+                "justify" => "justify",
+                _ => "",
+            };
+            if !v.is_empty() {
+                let _ = write!(css, "text-align:{v};");
+            }
+        }
+    }
+    if cell || matches!(name, "tr" | "thead" | "tbody" | "tfoot") {
+        // a row's valign reaches its cells (vertical-align does not inherit)
+        let va = e.attr("valign").or_else(|| {
+            if cell {
+                doc.get(id).parent.and_then(|p| doc.element(p)).and_then(|r| r.attr("valign"))
+            } else {
+                None
+            }
+        });
+        if let Some(v) = va {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                let _ = write!(css, "vertical-align:{v};");
+            }
+        }
+    }
+    if name == "table" {
+        if doc.quirks {
+            // quirks-mode UA rule: tables do not inherit text-align (HTML §15.3.1)
+            css.push_str("text-align:start;");
+        }
+        if let Some(s) = e.attr("cellspacing").and_then(length) {
+            if !s.ends_with('%') {
+                let _ = write!(css, "border-spacing:{s};");
+            }
+        }
+        if let Some(b) = e.attr("border").map(|b| length(b).unwrap_or_else(|| "1px".into())) {
+            if !b.ends_with('%') && b != "0px" {
+                let _ = write!(css, "border:{b} solid gray;");
+            }
+        }
+    }
+    if cell {
+        if let Some(t) = table_of(doc, id) {
+            if let Some(p) = t.attr("cellpadding").and_then(length) {
+                if !p.ends_with('%') {
+                    let _ = write!(css, "padding:{p};");
+                }
+            }
+            if t.attr("border").is_some_and(|b| length(b).is_none_or(|l| l != "0px")) {
+                css.push_str("border:1px solid gray;");
+            }
+        }
+    }
+    css
+}
+
 /// Put each rendered generated element's `content` text into its text child.
 pub fn fill_generated_content(doc: &mut Document, styles: &StyleMap) {
     for i in 0..doc.nodes.len() {
@@ -883,23 +1090,146 @@ fn finalize(s: &mut ComputedStyle, parent: &ComputedStyle, e: &ElementData) {
     for i in 0..4 {
         s.border[i] = if s.border_style[i] == BorderStyle::None { 0.0 } else { s.border_spec[i] };
     }
+    if s.display_contents {
+        // no box of its own
+        s.margin = [0.0; 4];
+        s.padding = [0.0; 4];
+        s.border = [0.0; 4];
+        s.background = Color::TRANSPARENT;
+        s.width = None;
+        s.height = None;
+        s.min_width = None;
+        s.min_height = None;
+        s.max_width = None;
+        s.max_height = None;
+        s.position = Position::Static;
+        s.float = Float::None;
+        s.overflow_hidden = false;
+        s.opacity = 1.0;
+        s.transform = None;
+    }
     if s.out_of_flow() || s.float != Float::None {
         // blockification (CSS 2.1 §9.7)
         s.display = match s.display {
             Display::Inline | Display::InlineBlock => Display::Block,
             Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
             d => d,
         };
     }
-    if parent.display.is_flex() {
-        // flex items are blockified
+    if parent.display.is_flex() || parent.display.is_grid() {
+        // flex and grid items are blockified
         s.display = match s.display {
             Display::Inline | Display::InlineBlock => Display::Block,
             Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
             d => d,
         };
     }
     let _ = e;
+}
+
+/// `transform` functions → [`Transform`]. Translations and scales compose (left to right, the
+/// way CSS applies them to points right to left); rotate/skew/3-D functions are flagged.
+/// Returns `None` for an unparseable value (the declaration is ignored).
+fn parse_transform(values: &[Value], fs: f32, env: &Env) -> Option<Transform> {
+    let mut t = Transform::IDENTITY;
+    let mut any = false;
+    for v in values {
+        let Value::Func(f) = v else { return None };
+        let open = f.find('(')?;
+        let name = f[..open].trim().to_ascii_lowercase();
+        let inner = f.get(open + 1..f.len().saturating_sub(1))?;
+        let args: Vec<Value> = alnilam_css::split_top_level(inner, b',')
+            .iter()
+            .flat_map(|a| a.split_whitespace())
+            .filter_map(alnilam_css::parse_value)
+            .collect();
+        let length = |i: usize| -> Option<Dim> {
+            match args.get(i) {
+                None => Some(Dim::Px(0.0)),
+                Some(a) => dim(a, fs, env),
+            }
+        };
+        let number = |i: usize| -> Option<f32> {
+            match args.get(i)? {
+                Value::Number(n) => Some(*n),
+                Value::Length(n, Unit::Percent) => Some(n / 100.0),
+                _ => None,
+            }
+        };
+        // a translation after a scale is itself scaled
+        let add = |t: &mut Transform, x: Dim, y: Dim| {
+            let sc = |d: Dim, k: f32| match d {
+                Dim::Px(v) => Dim::Px(v * k),
+                Dim::Pct(p) => Dim::Pct(p * k),
+                Dim::Calc(v, p) => Dim::Calc(v * k, p * k),
+            };
+            let plus = |a: Dim, b: Dim| {
+                let (ap, aq) = dim_parts(a);
+                let (bp, bq) = dim_parts(b);
+                let (px, q) = (ap + bp, aq + bq);
+                if q == 0.0 {
+                    Dim::Px(px)
+                } else if px == 0.0 {
+                    Dim::Pct(q)
+                } else {
+                    Dim::Calc(px, q)
+                }
+            };
+            t.tx = plus(t.tx, sc(x, t.sx));
+            t.ty = plus(t.ty, sc(y, t.sy));
+        };
+        match name.as_str() {
+            "translate" => {
+                let x = length(0)?;
+                add(&mut t, x, length(1)?);
+            }
+            "translatex" => add(&mut t, length(0)?, Dim::Px(0.0)),
+            "translatey" => add(&mut t, Dim::Px(0.0), length(0)?),
+            "translate3d" => {
+                let x = length(0)?;
+                add(&mut t, x, length(1)?);
+            }
+            "scale" | "scale3d" => {
+                let x = number(0)?;
+                let y = if name == "scale" { number(1).unwrap_or(x) } else { number(1)? };
+                t.sx *= x;
+                t.sy *= y;
+            }
+            "scalex" => t.sx *= number(0)?,
+            "scaley" => t.sy *= number(0)?,
+            "matrix" => {
+                let m: Vec<f32> = (0..6).map(number).collect::<Option<Vec<f32>>>()?;
+                if m[1] != 0.0 || m[2] != 0.0 {
+                    t.unsupported = true;
+                }
+                add(&mut t, Dim::Px(m[4]), Dim::Px(m[5]));
+                t.sx *= m[0];
+                t.sy *= m[3];
+            }
+            "rotate" | "rotatex" | "rotatey" | "rotatez" | "rotate3d" | "skew" | "skewx" | "skewy" | "perspective" | "matrix3d" | "translatez" | "scalez" => {
+                // `rotate(0)` and friends are the identity
+                let zero = matches!(args.as_slice(), [Value::Number(n)] | [Value::Length(n, _)] if *n == 0.0)
+                    || matches!(args.first(), Some(Value::Func(a)) if a.trim() == "0deg");
+                if !zero {
+                    t.unsupported = true;
+                }
+            }
+            _ => return None,
+        }
+        any = true;
+    }
+    any.then_some(t)
+}
+
+/// `(px, percent)` parts of a [`Dim`].
+fn dim_parts(d: Dim) -> (f32, f32) {
+    match d {
+        Dim::Px(v) => (v, 0.0),
+        Dim::Pct(p) => (0.0, p),
+        Dim::Calc(v, p) => (v, p),
+    }
 }
 
 /// Evaluation context for lengths.
@@ -1223,6 +1553,20 @@ pub fn is_pseudo(e: &ElementData) -> bool {
     e.name.starts_with("::")
 }
 
+/// `justify-content` / `align-content` keyword.
+fn content_kw(kw: &str) -> Option<Justify> {
+    Some(match kw {
+        "normal" | "stretch" => Justify::Stretch,
+        "flex-start" | "start" | "left" => Justify::Start,
+        "flex-end" | "end" | "right" => Justify::End,
+        "center" => Justify::Center,
+        "space-between" => Justify::SpaceBetween,
+        "space-around" => Justify::SpaceAround,
+        "space-evenly" => Justify::SpaceEvenly,
+        _ => return None,
+    })
+}
+
 fn align_kw(kw: &str) -> Option<Align> {
     Some(match kw {
         "stretch" | "normal" => Align::Stretch,
@@ -1268,22 +1612,30 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             "float" => s.float = Float::None,
             "position" => s.position = Position::Static,
             "z-index" => s.z_index = None,
+            "opacity" => s.opacity = 1.0,
+            "transform" => s.transform = None,
             _ => {}
         }
         return;
     }
     let fs = s.font_size;
     let name = d.name.as_str();
+    if name.starts_with("grid-") && grid::apply_grid(s, name, &d.value, fs, env) {
+        return;
+    }
     match name {
         "display" => {
             let kw2 = d.value.get(1).and_then(|v| if let Value::Keyword(k) = v { Some(k.as_str()) } else { None });
+            s.display_contents = kw == "contents" && kw2.is_none();
             s.display = match (kw, kw2) {
-                ("block" | "flow-root" | "grid" | "flow" | "-webkit-box" | "contents" | "ruby", None) => Display::Block,
+                ("block" | "flow-root" | "flow" | "-webkit-box" | "contents" | "ruby", None) => Display::Block,
                 ("block", Some("flex")) | ("flex", None) | ("-webkit-flex", None) | ("-ms-flexbox", None) => Display::Flex,
                 ("inline", Some("flex")) | ("inline-flex", None) | ("-webkit-inline-flex", None) => Display::InlineFlex,
                 ("list-item", _) | ("block", Some("list-item")) => Display::ListItem,
                 ("inline", None) | ("inline", Some("flow")) => Display::Inline,
-                ("inline-block" | "inline-grid" | "inline-table", None) | ("inline", Some("flow-root")) => Display::InlineBlock,
+                ("grid", None) | ("block", Some("grid")) | ("-ms-grid", None) => Display::Grid,
+                ("inline-grid", None) | ("inline", Some("grid")) | ("-ms-inline-grid", None) => Display::InlineGrid,
+                ("inline-block" | "inline-table", None) | ("inline", Some("flow-root")) => Display::InlineBlock,
                 ("table", None) => Display::Table,
                 ("table-row-group" | "table-header-group" | "table-footer-group", None) => Display::TableRowGroup,
                 ("table-row", None) => Display::TableRow,
@@ -1479,11 +1831,25 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             }
         }
         "opacity" => {
-            if let Value::Number(n) = v {
-                if *n < 0.05 {
+            let o = match v {
+                Value::Number(n) => Some(*n),
+                Value::Length(n, Unit::Percent) => Some(n / 100.0),
+                _ => None,
+            };
+            if let Some(o) = o.filter(|o| o.is_finite()) {
+                let o = o.clamp(0.0, 1.0);
+                s.opacity = o;
+                if o < 0.05 {
                     s.transparent = true;
                 }
             }
+        }
+        "transform" => {
+            s.transform = if kw == "none" {
+                None
+            } else {
+                parse_transform(&d.value, fs, env).or(s.transform)
+            };
         }
         "overflow-x" | "overflow-y" => {
             if matches!(kw, "hidden" | "clip" | "auto" | "scroll") {
@@ -1519,17 +1885,14 @@ fn apply(s: &mut ComputedStyle, d: &Declaration, parent: &ComputedStyle, env: &E
             }
         }
         "flex-wrap" => s.flex_wrap = matches!(kw, "wrap" | "wrap-reverse"),
-        "justify-content" => {
-            s.justify_content = match kw {
-                "flex-start" | "start" | "left" | "normal" | "stretch" => Justify::Start,
-                "flex-end" | "end" | "right" => Justify::End,
-                "center" => Justify::Center,
-                "space-between" => Justify::SpaceBetween,
-                "space-around" => Justify::SpaceAround,
-                "space-evenly" => Justify::SpaceEvenly,
-                _ => s.justify_content,
+        "justify-content" => s.justify_content = content_kw(kw).unwrap_or(s.justify_content),
+        "align-content" => s.align_content = content_kw(kw).unwrap_or(s.align_content),
+        "justify-items" => {
+            if let Some(a) = d.value.iter().find_map(|v| if let Value::Keyword(k) = v { align_kw(k) } else { None }) {
+                s.justify_items = a
             }
         }
+        "justify-self" => s.justify_self = if kw == "auto" { None } else { align_kw(kw).or(s.justify_self) },
         "align-items" => {
             if let Some(a) = align_kw(kw) {
                 s.align_items = a
@@ -1658,11 +2021,78 @@ mod tests {
     }
 
     #[test]
+    fn opacity_transform_and_stacking_context() {
+        let (d, m) = styled(
+            "<div id=a style='opacity:40%'><p id=b>x</p></div>\
+             <div id=c style='transform: translateX(-50%) scale(1.5) translate(4px, 2em)'></div>\
+             <div id=e style='transform: rotate(45deg)'></div><div id=f style='transform: none'></div>\
+             <div id=g style='position:relative'></div><div id=h style='position:absolute;z-index:0'></div>\
+             <div id=i style='position:sticky'></div><div id=j style='transform: bogus(1)'></div>",
+        );
+        let st = |id: &str| {
+            let n = (0..d.nodes.len() as u32)
+                .map(NodeId)
+                .find(|&n| d.element(n).and_then(|e| e.id()) == Some(id))
+                .unwrap_or_else(|| panic!("#{id}"));
+            m.get(n).cloned().unwrap_or_else(|| panic!("style #{id}"))
+        };
+        assert!((st("a").opacity - 0.4).abs() < 1e-6);
+        assert_eq!(st("b").opacity, 1.0, "opacity is not inherited");
+        let t = st("c").transform.unwrap_or_else(|| panic!("transform"));
+        // the later translate is scaled by the earlier scale
+        assert_eq!((t.tx, t.ty, t.sx, t.sy), (Dim::Calc(6.0, -50.0), Dim::Px(48.0), 1.5, 1.5));
+        assert!(!t.unsupported);
+        assert!(st("e").transform.is_some_and(|t| t.unsupported));
+        assert!(st("f").transform.is_none());
+        assert!(st("j").transform.is_none(), "invalid value ignored");
+        for (id, ctx) in [
+            ("a", true),
+            ("b", false),
+            ("c", true),
+            ("e", true),
+            ("f", false),
+            ("g", false),
+            ("h", true),
+            ("i", true),
+        ] {
+            assert_eq!(st(id).stacking_context(), ctx, "#{id}");
+        }
+    }
+
+    #[test]
     fn inline_and_important() {
         let (d, m) = styled("<style>p{color:red!important}</style><p style='color:blue;margin:0 auto'>x</p>");
         let s = m.get(d.find("p").unwrap()).unwrap();
         assert_eq!(s.color, Color::rgb(255, 0, 0));
         assert!(s.margin[1].is_nan());
+    }
+
+    #[test]
+    fn presentational_hints_between_ua_and_author() {
+        let html = "<style>.c{background-color:blue}</style>\
+            <table width=85% cellpadding=3 cellspacing=0 bgcolor='#ff6600' align=center>\
+            <tr valign=top><td width=18 align=right>a</td><td class=c bgcolor=red height=10>b</td></tr></table>";
+        let (d, m) = styled(html);
+        let t = m.get(d.find("table").unwrap()).unwrap();
+        assert_eq!(t.background, Color::rgb(255, 102, 0));
+        assert_eq!(t.border_spacing, 0.0);
+        assert_eq!(t.width.map(|w| w.resolve(1000.0)), Some(850.0));
+        assert!(t.margin[1].is_nan() && t.margin[3].is_nan(), "align=center centres the table");
+        let a = m.get(d.find("td").unwrap()).unwrap();
+        assert_eq!(a.width.map(|w| w.resolve(1000.0)), Some(18.0));
+        assert_eq!(a.padding, [3.0; 4], "cellpadding beats the UA cell padding");
+        assert_eq!(a.text_align, TextAlign::Right);
+        assert_eq!(a.vertical_align, VerticalAlign::Top, "row valign reaches the cell");
+        let td = d.find("td").unwrap();
+        let tr = d.get(td).parent.unwrap();
+        let b = m.get(d.get(tr).children[1]).unwrap();
+        assert_eq!(b.background, Color::rgb(0, 0, 255), "author CSS beats bgcolor");
+        assert_eq!(b.height.and_then(|h| h.px()), Some(10.0));
+        // quirks mode (no doctype): tables do not inherit text-align from <center>
+        let (d, m) = styled("<center><table><tr><td>x</td></tr></table></center>");
+        assert_eq!(m.get(d.find("td").unwrap()).unwrap().text_align, TextAlign::Start);
+        let (d, m) = styled("<!DOCTYPE html><center><table><tr><td>x</td></tr></table></center>");
+        assert_ne!(m.get(d.find("td").unwrap()).unwrap().text_align, TextAlign::Start);
     }
 
     #[test]

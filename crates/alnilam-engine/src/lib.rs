@@ -4,9 +4,12 @@
 //! Each stage is timed so every change can be measured against the performance budget.
 //!
 //! Resource loading (`Engine::load_url`, and `Engine::load` for local files):
-//! * the document is fetched with `alnilam-net` (TLS, redirects, compression, charset detection)
-//! * a **preload scanner** tokenizes the raw HTML for `<base>`, `<link rel=stylesheet>` and `<img>`
-//!   and starts fetching them on worker threads *while* the DOM is being built
+//! * **streaming** (default for URLs): the HTML is parsed *while it downloads*. Each body piece is
+//!   charset-decoded and fed to an incremental tokenizer/tree builder; every `<link rel=stylesheet>`
+//!   and `<img>` is queued to fetch workers the moment its tag is parsed, and stylesheets are parsed
+//!   on the worker as soon as they arrive, so CSS download and parsing overlap the HTML download
+//! * otherwise (local files, `streaming = false`) a **preload scanner** tokenizes the raw HTML for
+//!   `<base>`, `<link rel=stylesheet>` and `<img>` and fetches them on worker threads while the DOM is built
 //! * stylesheets are applied in document order together with `<style>` blocks; `@import` is followed
 //!   (depth ≤ 4); `<link media>` is honoured
 //! * images are fetched in parallel and decoded in parallel (rayon)
@@ -19,8 +22,10 @@ use std::time::{Duration, Instant};
 
 pub use alnilam_css::MediaEnv;
 use alnilam_css::{parse_media_query_list, parse_stylesheet, MediaQueryList, Stylesheet};
+use alnilam_dom::StreamParser;
 pub use alnilam_dom::{Document, NodeId};
 pub use alnilam_layout::{ApproxMetrics, FontMetrics, Fragment, IntrinsicSizes};
+use alnilam_net::{encoding_rs, BodySink};
 pub use alnilam_net::{Client, Response, Url};
 pub use alnilam_paint::{Canvas, DisplayItem, FontSet, Image, ImageMap};
 use alnilam_style::{style_text, StyleEngine, StyleMap};
@@ -46,11 +51,15 @@ pub struct Timings {
     pub layout: Duration,
     pub display_list: Duration,
     pub raster: Duration,
+    /// The document was parsed while downloading: `parse` overlaps `net_html` (and is inside it).
+    pub streamed: bool,
 }
 
 impl Timings {
+    /// Wall-clock total (overlapping streamed parse time is counted once).
     pub fn total(&self) -> Duration {
-        self.net_html + self.parse + self.net_resources + self.css + self.images + self.style + self.layout + self.display_list + self.raster
+        let parse = if self.streamed { Duration::ZERO } else { self.parse };
+        self.net_html + parse + self.net_resources + self.css + self.images + self.style + self.layout + self.display_list + self.raster
     }
 }
 
@@ -66,8 +75,16 @@ pub struct LoadStats {
     pub images_found: usize,
     pub images_loaded: usize,
     pub image_bytes: usize,
-    /// Resources the preload scanner discovered before the DOM was built.
+    /// Resources the preload scanner (or the streaming parser) discovered before the DOM was built.
     pub preloaded: usize,
+    /// Streaming load: time from the request to the first subresource request, and to the last HTML byte.
+    pub first_subresource_at: Option<Duration>,
+    pub html_done_at: Option<Duration>,
+    /// Body pieces the streamed HTML arrived in.
+    pub html_chunks: usize,
+    /// Subresources nobody had requested before the DOM was finished (fetched afterwards, on the
+    /// critical path): stylesheets and images the scanner/streamer missed, and `@import`s.
+    pub late_fetches: usize,
     pub errors: Vec<String>,
 }
 
@@ -96,6 +113,10 @@ pub struct Engine {
     pub client: Arc<Client>,
     /// Load subresources (stylesheets, images). Off for headless tests.
     pub load_resources: bool,
+    /// Parse network documents while they download (see the module docs). On by default.
+    pub streaming: bool,
+    /// Vertical scroll offset the page is laid out and rendered at (`position: fixed` / `sticky`).
+    pub scroll_y: f32,
 }
 
 /// Subresources found by the preload scanner.
@@ -106,8 +127,18 @@ struct Discovered {
     images: Vec<String>,
 }
 
+/// The image URL an `<img>` will load: the `srcset` candidate for the viewport, else `src`.
+/// The preload scanner, the streaming parser and the image pass must agree, or images are fetched twice.
+fn img_source(srcset: Option<&str>, sizes: Option<&str>, src: Option<&str>, viewport_width: f32) -> Option<String> {
+    let picked = srcset.and_then(|set| {
+        let slot = alnilam_image::resolve_sizes(sizes.unwrap_or(""), viewport_width);
+        alnilam_image::pick_srcset(set, slot, 1.0)
+    });
+    picked.or_else(|| src.map(str::to_owned)).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
 /// Preload scanner: a token-level pass over raw HTML that finds subresources without building a DOM.
-fn preload_scan(html: &str) -> Discovered {
+fn preload_scan(html: &str, viewport_width: f32) -> Discovered {
     let mut d = Discovered::default();
     let mut in_template = 0;
     for tok in alnilam_html::Tokenizer::new(html) {
@@ -126,7 +157,8 @@ fn preload_scan(html: &str) -> Discovered {
                         }
                     }
                     "img" => {
-                        if let Some(s) = attr("src").filter(|s| !s.is_empty() && !s.starts_with("data:")) {
+                        let src = img_source(attr("srcset").as_deref(), attr("sizes").as_deref(), attr("src").as_deref(), viewport_width);
+                        if let Some(s) = src.filter(|s| !s.starts_with("data:")) {
                             d.images.push(s);
                         }
                     }
@@ -147,6 +179,218 @@ fn is_stylesheet_link(rel: Option<&str>) -> bool {
     })
 }
 
+// ---------------------------------------------------------------- streaming load
+
+/// A subresource fetched by the streaming loader's workers.
+struct Prefetched {
+    resp: Arc<Response>,
+    /// Stylesheets are parsed on the worker as soon as they arrive (overlapping the HTML download).
+    sheet: Option<Stylesheet>,
+}
+
+/// Fetch workers of a streaming load.
+const STREAM_WORKERS: usize = 8;
+
+/// What a fetch worker should do with a URL.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Css,
+    Image,
+}
+
+/// Receives the HTML body while it downloads: decodes it, feeds the incremental parser and queues
+/// every stylesheet and image the parser meets for immediate fetching.
+struct Streamer<'q> {
+    parser: StreamParser,
+    /// Decided once the head (Content-Type) and enough of the body (BOM / `<meta charset>`) are known.
+    decoder: Option<encoding_rs::Decoder>,
+    encoding: &'static str,
+    content_type: Option<String>,
+    held: Vec<u8>,
+    text: String,
+    url: Option<Url>,
+    /// `<base href>` once seen (only the first counts, and only before any resource URL is resolved).
+    base: Option<Url>,
+    base_fixed: bool,
+    queue: &'q std::sync::mpsc::Sender<(Url, Kind)>,
+    seen: std::collections::HashSet<String>,
+    in_template: u32,
+    load_resources: bool,
+    /// For picking `srcset` candidates (must match the image pass).
+    viewport_width: f32,
+    pub parse_time: Duration,
+    pub bytes: usize,
+    pub chunks: usize,
+    pub discovered: usize,
+    pub started: Instant,
+    /// Time from the request until the first subresource was queued.
+    pub first_queued: Option<Duration>,
+}
+
+/// Bytes to wait for before trusting the `<meta charset>` prescan (HTML spec: 1024).
+const PRESCAN_BYTES: usize = 1024;
+
+impl<'q> Streamer<'q> {
+    fn new(queue: &'q std::sync::mpsc::Sender<(Url, Kind)>, load_resources: bool, viewport_width: f32) -> Self {
+        Streamer {
+            parser: StreamParser::new(),
+            decoder: None,
+            encoding: "UTF-8",
+            content_type: None,
+            held: Vec::new(),
+            text: String::new(),
+            url: None,
+            base: None,
+            base_fixed: false,
+            queue,
+            seen: Default::default(),
+            in_template: 0,
+            load_resources,
+            viewport_width,
+            parse_time: Duration::ZERO,
+            bytes: 0,
+            chunks: 0,
+            discovered: 0,
+            started: Instant::now(),
+            first_queued: None,
+        }
+    }
+
+    /// Feed decoded text to the parser, queueing discovered resources.
+    fn parse(&mut self, last: bool) {
+        let t = Instant::now();
+        let text = std::mem::take(&mut self.text);
+        let Streamer {
+            parser,
+            url,
+            base,
+            base_fixed,
+            queue,
+            seen,
+            in_template,
+            load_resources,
+            viewport_width,
+            discovered,
+            started,
+            first_queued,
+            ..
+        } = self;
+        let mut hook = |name: &str, attrs: &[(String, String)]| {
+            let attr = |k: &str| attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim());
+            match name {
+                "template" => *in_template += 1,
+                _ if *in_template > 0 => {}
+                "base" if !*base_fixed => {
+                    *base_fixed = true;
+                    if let (Some(u), Some(h)) = (url.as_ref(), attr("href")) {
+                        *base = u.join(h).ok();
+                    }
+                }
+                "link" | "img" if *load_resources => {
+                    let (kind, href) = if name == "link" {
+                        if !is_stylesheet_link(attr("rel")) {
+                            return;
+                        }
+                        (Kind::Css, attr("href").map(str::to_owned))
+                    } else {
+                        (Kind::Image, img_source(attr("srcset"), attr("sizes"), attr("src"), *viewport_width))
+                    };
+                    let Some(href) = href.filter(|h| !h.is_empty() && !h.starts_with("data:")) else {
+                        return;
+                    };
+                    *base_fixed = true;
+                    let Some(b) = base.as_ref().or(url.as_ref()) else { return };
+                    let Ok(abs) = b.join(&href) else { return };
+                    if abs.scheme() == "data" || !seen.insert(abs.to_string()) {
+                        return;
+                    }
+                    *discovered += 1;
+                    first_queued.get_or_insert_with(|| started.elapsed());
+                    let _ = queue.send((abs, kind));
+                }
+                _ => {}
+            }
+        };
+        if !text.is_empty() {
+            parser.feed(&text, &mut hook);
+        }
+        let _ = last;
+        self.parse_time += t.elapsed();
+    }
+
+    fn decode(&mut self, bytes: &[u8], last: bool) {
+        if let Some(d) = self.decoder.as_mut() {
+            let need = d.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3 + 16);
+            self.text.reserve(need);
+            let (_, _, _) = d.decode_to_string(bytes, &mut self.text, last);
+            self.parse(last);
+        }
+    }
+
+    fn pick_decoder(&mut self) {
+        let enc = alnilam_net::detect_html_encoding(&self.held, self.content_type.as_deref());
+        self.encoding = enc.name();
+        // the BOM, if any, is removed by the decoder
+        self.decoder = Some(enc.new_decoder());
+        let held = std::mem::take(&mut self.held);
+        self.decode(&held, false);
+    }
+
+    /// End of the body: flush everything and return the finished document.
+    fn finish(mut self) -> (Document, StreamStats) {
+        if self.decoder.is_none() {
+            self.pick_decoder();
+        }
+        self.decode(&[], true);
+        let t = Instant::now();
+        let mut noop = |_: &str, _: &[(String, String)]| {};
+        let dom = self.parser.finish(&mut noop);
+        self.parse_time += t.elapsed();
+        let stats = StreamStats {
+            parse_time: self.parse_time,
+            bytes: self.bytes,
+            chunks: self.chunks,
+            discovered: self.discovered,
+            first_queued: self.first_queued,
+            encoding: self.encoding,
+            base: self.base,
+        };
+        (dom, stats)
+    }
+}
+
+impl BodySink for Streamer<'_> {
+    fn head(&mut self, url: &Url, _status: u16, headers: &[(String, String)]) {
+        self.url = Some(url.clone());
+        self.content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone());
+    }
+
+    fn data(&mut self, bytes: &[u8]) {
+        self.bytes += bytes.len();
+        self.chunks += 1;
+        if self.decoder.is_some() {
+            self.decode(bytes, false);
+            return;
+        }
+        self.held.extend_from_slice(bytes);
+        let charset_known = self.content_type.as_deref().and_then(alnilam_net::charset_param).is_some();
+        if charset_known || self.held.len() >= PRESCAN_BYTES {
+            self.pick_decoder();
+        }
+    }
+}
+
+/// Outcome of a streamed parse.
+struct StreamStats {
+    parse_time: Duration,
+    bytes: usize,
+    chunks: usize,
+    discovered: usize,
+    first_queued: Option<Duration>,
+    encoding: &'static str,
+    base: Option<Url>,
+}
+
 /// Fetched subresource bodies by absolute URL.
 type Fetched = HashMap<String, Arc<Response>>;
 
@@ -161,6 +405,8 @@ impl Engine {
             fonts: FontSet::system().ok(),
             client: Arc::new(Client::new()),
             load_resources: true,
+            streaming: true,
+            scroll_y: 0.0,
         }
     }
 
@@ -182,6 +428,9 @@ impl Engine {
 
     /// Fetch a page over the network (or `file://`) and run the whole pipeline up to the display list.
     pub fn load_url(&self, url: &str) -> Result<Page, String> {
+        if self.streaming {
+            return self.load_url_streaming(url);
+        }
         let s = Instant::now();
         let resp = self.client.get(url).map_err(|e| format!("{url}: {e}"))?;
         if !resp.is_success() {
@@ -230,8 +479,8 @@ impl Engine {
 
         // --- preload scanner + parse, overlapped
         let s = Instant::now();
-        let (mut dom, mut fetched, base, parse_time) = if self.load_resources && base.is_some() {
-            let found = preload_scan(html);
+        let (dom, fetched, base, parse_time) = if self.load_resources && base.is_some() {
+            let found = preload_scan(html, self.viewport_width);
             let doc_base = resolve_base(&base, &found);
             let css_urls: Vec<Url> = found.styles.iter().filter_map(|h| doc_base.as_ref()?.join(h).ok()).collect();
             let img_urls: Vec<Url> = found.images.iter().filter_map(|h| doc_base.as_ref()?.join(h).ok()).collect();
@@ -253,7 +502,86 @@ impl Engine {
         };
         t.parse = parse_time;
         t.net_resources = s.elapsed().saturating_sub(parse_time);
+        self.build_page(dom, fetched, HashMap::new(), base, t, stats)
+    }
 
+    /// Streaming load (see the module docs): parse while downloading, fetch subresources the
+    /// moment their tags are parsed, parse stylesheets on the fetch workers.
+    fn load_url_streaming(&self, url: &str) -> Result<Page, String> {
+        let u = Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
+        let start = Instant::now();
+        let results: std::sync::Mutex<HashMap<String, Prefetched>> = std::sync::Mutex::default();
+        let (tx, rx) = std::sync::mpsc::channel::<(Url, Kind)>();
+        let rx = std::sync::Mutex::new(rx);
+        let workers = if self.load_resources { STREAM_WORKERS } else { 0 };
+        let (resp, dom, ss, html_done, wait) = std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let job = match rx.lock() {
+                        Ok(r) => r.recv(),
+                        Err(_) => break,
+                    };
+                    let Ok((u, kind)) = job else { break };
+                    if let Ok(resp) = self.client.get_url(&u) {
+                        let sheet = (kind == Kind::Css && resp.is_success()).then(|| parse_stylesheet(&resp.css_text()));
+                        if let Ok(mut m) = results.lock() {
+                            m.insert(u.to_string(), Prefetched { resp, sheet });
+                        }
+                    }
+                });
+            }
+            let mut st = Streamer::new(&tx, self.load_resources, self.viewport_width);
+            st.started = start;
+            let resp = self.client.get_streaming(&u, &mut st);
+            let html_done = start.elapsed();
+            let (dom, ss) = st.finish();
+            drop(tx); // workers drain the queue and exit; the scope joins them
+            (resp, dom, ss, html_done, Instant::now())
+        });
+        let net_wait = wait.elapsed();
+        let resp = resp.map_err(|e| format!("{url}: {e}"))?;
+        if !resp.is_success() {
+            return Err(format!("{url}: HTTP {}", resp.status));
+        }
+        let mut fetched = Fetched::new();
+        let mut preparsed = HashMap::new();
+        for (k, p) in results.into_inner().unwrap_or_default() {
+            if let Some(sheet) = p.sheet {
+                preparsed.insert(k.clone(), sheet);
+            }
+            fetched.insert(k, p.resp);
+        }
+        let t = Timings {
+            net_html: html_done.saturating_sub(ss.parse_time),
+            parse: ss.parse_time,
+            net_resources: net_wait,
+            streamed: true,
+            ..Timings::default()
+        };
+        let stats = LoadStats {
+            url: Some(resp.url.to_string()),
+            encoding: ss.encoding,
+            html_bytes: ss.bytes,
+            preloaded: ss.discovered,
+            first_subresource_at: ss.first_queued,
+            html_done_at: Some(html_done),
+            html_chunks: ss.chunks,
+            ..LoadStats::default()
+        };
+        let base = ss.base.or_else(|| Some(resp.url.clone()));
+        Ok(self.build_page(dom, fetched, preparsed, base, t, stats))
+    }
+
+    /// Everything after the DOM exists: stylesheets, images, style, layout, display list.
+    fn build_page(
+        &self,
+        mut dom: Document,
+        mut fetched: Fetched,
+        mut preparsed: HashMap<String, Stylesheet>,
+        base: Option<Url>,
+        mut t: Timings,
+        mut stats: LoadStats,
+    ) -> Page {
         // --- stylesheets in document order
         let s = Instant::now();
         let mut sheets: Vec<Stylesheet> = Vec::new();
@@ -280,15 +608,27 @@ impl Engine {
                     let Some(url) = e.attr("href").and_then(|h| base.as_ref()?.join(h.trim()).ok()) else {
                         continue;
                     };
+                    if self.load_resources && !fetched.contains_key(url.as_str()) {
+                        stats.late_fetches += 1;
+                    }
                     let ns = Instant::now();
                     let resp = self.get_cached(&url, &mut fetched);
                     css_net += ns.elapsed();
                     match resp {
                         Some(r) if r.is_success() => {
-                            let text = r.css_text();
-                            stats.css_bytes += text.len();
                             stats.stylesheets += 1;
-                            let sheet = parse_stylesheet(&text);
+                            // parsed on a fetch worker during a streaming load
+                            let sheet = match preparsed.remove(url.as_str()) {
+                                Some(sheet) => {
+                                    stats.css_bytes += r.body.len();
+                                    sheet
+                                }
+                                None => {
+                                    let text = r.css_text();
+                                    stats.css_bytes += text.len();
+                                    parse_stylesheet(&text)
+                                }
+                            };
                             self.push_with_imports(sheet, Some(&r.url), media, 0, &mut sheets, &mut fetched, &mut stats, &mut css_net);
                         }
                         Some(r) => stats.errors.push(format!("{url}: HTTP {}", r.status)),
@@ -320,19 +660,11 @@ impl Engine {
             if e.name != "img" {
                 continue;
             }
-            let picked = e.attr("srcset").and_then(|set| {
-                let slot = alnilam_image::resolve_sizes(e.attr("sizes").unwrap_or(""), self.viewport_width);
-                alnilam_image::pick_srcset(set, slot, 1.0)
-            });
-            let Some(src) = picked.or_else(|| e.attr("src").map(str::to_owned)) else {
+            let Some(src) = img_source(e.attr("srcset"), e.attr("sizes"), e.attr("src"), self.viewport_width) else {
                 continue;
             };
-            let src = src.trim();
-            if src.is_empty() {
-                continue;
-            }
             stats.images_found += 1;
-            img_nodes.push((id, src.to_owned()));
+            img_nodes.push((id, src));
         }
         let mut missing: Vec<Url> = Vec::new();
         let mut resolved: Vec<(NodeId, Option<Url>, String)> = Vec::new();
@@ -358,6 +690,7 @@ impl Engine {
         if !missing.is_empty() {
             missing.sort_by(|a, b| a.as_str().cmp(b.as_str()));
             missing.dedup();
+            stats.late_fetches += missing.len();
             fetched.extend(self.fetch_all(&missing, 8));
         }
         let img_net = net_s.elapsed();
@@ -425,7 +758,12 @@ impl Engine {
             Some(f) => f,
             None => &ApproxMetrics,
         };
-        let lr = alnilam_layout::layout_with_images(&dom, &styles, self.viewport_width, fm, &intrinsic);
+        let vp = alnilam_layout::Viewport {
+            width: self.viewport_width,
+            height: self.viewport_height,
+            scroll_y: self.scroll_y.max(0.0),
+        };
+        let lr = alnilam_layout::layout_in_viewport(&dom, &styles, &vp, fm, &intrinsic);
         t.layout = s.elapsed();
 
         let s = Instant::now();
@@ -471,6 +809,7 @@ impl Engine {
             let urls: Vec<(Url, Option<MediaQueryList>)> = imports.into_iter().filter_map(|(u, m)| Some((base?.join(&u).ok()?, m))).collect();
             let ns = Instant::now();
             let todo: Vec<Url> = urls.iter().map(|u| u.0.clone()).filter(|u| !fetched.contains_key(u.as_str())).collect();
+            stats.late_fetches += todo.len();
             fetched.extend(self.fetch_all(&todo, 6));
             *css_net += ns.elapsed();
             for (u, m) in urls {
@@ -519,6 +858,19 @@ impl Engine {
         let bg = canvas_background(page).unwrap_or(alnilam_css::Color::WHITE);
         let mut c = Canvas::new(self.viewport_width as usize, h, bg);
         c.paint(&page.display_list, self.fonts.as_ref());
+        page.timings.raster = s.elapsed();
+        c
+    }
+
+    /// Rasterize only what the viewport shows at [`Engine::scroll_y`] (like a screen, not a full-page capture).
+    pub fn raster_viewport(&self, page: &mut Page) -> Canvas {
+        let s = Instant::now();
+        let h = (self.viewport_height.ceil() as usize).clamp(1, MAX_CANVAS_HEIGHT);
+        let bg = canvas_background(page).unwrap_or(alnilam_css::Color::WHITE);
+        let mut c = Canvas::new(self.viewport_width as usize, h, bg);
+        let dy = -self.scroll_y.max(0.0);
+        let dl: Vec<DisplayItem> = page.display_list.iter().map(|d| d.translated(0.0, dy)).collect();
+        c.paint(&dl, self.fonts.as_ref());
         page.timings.raster = s.elapsed();
         c
     }
@@ -617,14 +969,105 @@ mod tests {
         assert!(c.height > 50);
     }
 
+    /// A page whose HTML arrives slowly: the stylesheet in its head must be requested (and parsed)
+    /// before the HTML has finished downloading, and the result must match a non-streamed load.
+    #[test]
+    fn streaming_fetches_css_before_html_finishes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+        let l = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(_) => return, // no loopback networking in this environment
+        };
+        let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
+        let css_at: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let html_end: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let (c2, h2) = (Arc::clone(&css_at), Arc::clone(&html_end));
+        std::thread::spawn(move || {
+            for s in l.incoming().take(6).flatten() {
+                let (c3, h3) = (Arc::clone(&c2), Arc::clone(&h2));
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s);
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                        loop {
+                            let mut h = String::new();
+                            if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                        }
+                        let w = r.get_mut();
+                        if path == "/s.css" {
+                            if let Ok(mut c) = c3.lock() {
+                                c.get_or_insert_with(Instant::now);
+                            }
+                            let body = "p { color: #00ff00 } h1 { font-size: 40px }";
+                            let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                        } else {
+                            let head = "<!doctype html><html><head><link rel=stylesheet href=/s.css><title>t</title></head><body><h1>Slow</h1>";
+                            let tail = format!("{}<p>done</p></body></html>", "<p>filler text</p>".repeat(200));
+                            let _ = write!(
+                                w,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            );
+                            let _ = write!(w, "{:x}\r\n{head}\r\n", head.len());
+                            let _ = w.flush();
+                            std::thread::sleep(Duration::from_millis(400));
+                            let _ = write!(w, "{:x}\r\n{tail}\r\n0\r\n\r\n", tail.len());
+                            let _ = w.flush();
+                            if let Ok(mut h) = h3.lock() {
+                                h.get_or_insert_with(Instant::now);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut e = Engine::headless(400.0);
+        e.client = Arc::new(Client::with_options(alnilam_net::ClientOptions {
+            use_env_proxy: false,
+            cache: false,
+            ..alnilam_net::ClientOptions::default()
+        }));
+        let url = format!("http://127.0.0.1:{port}/");
+        let p = match e.load_url(&url) {
+            Ok(p) => p,
+            Err(err) => panic!("streamed load failed: {err}"),
+        };
+        let css = css_at.lock().ok().and_then(|c| *c);
+        let html = html_end.lock().ok().and_then(|h| *h);
+        assert!(
+            matches!((css, html), (Some(c), Some(h)) if c < h),
+            "stylesheet requested before the HTML finished"
+        );
+        assert!(p.timings.streamed);
+        assert_eq!(p.stats.preloaded, 1);
+        assert_eq!(p.stats.late_fetches, 0, "nothing fetched after the parse");
+        assert!(matches!((p.stats.first_subresource_at, p.stats.html_done_at), (Some(f), Some(d)) if f + Duration::from_millis(200) < d));
+        let s = |t: &str| p.dom.find(t).and_then(|n| p.styles.get(n)).cloned();
+        assert_eq!(s("h1").map(|s| s.font_size), Some(40.0), "pre-parsed stylesheet applied");
+        assert_eq!(s("p").map(|s| s.color), Some(alnilam_css::Color::rgb(0, 255, 0)));
+        // same document through the buffered path
+        e.streaming = false;
+        let q = e.load_url(&url).unwrap_or_else(|err| panic!("buffered load failed: {err}"));
+        assert_eq!(q.dom.dump(), p.dom.dump(), "streamed DOM equals the buffered DOM");
+        assert_eq!(q.fragments.len(), p.fragments.len());
+    }
+
     #[test]
     fn preload_scanner_finds_resources() {
         let d = preload_scan(
-            r#"<base href="https://x.test/a/"><link rel="stylesheet" href="s.css"><link rel="alternate stylesheet" href="alt.css"><link rel=icon href=i.ico><template><img src=t.png></template><img src="p.png"><img src="data:image/png;base64,AA">"#,
+            r#"<base href="https://x.test/a/"><link rel="stylesheet" href="s.css"><link rel="alternate stylesheet" href="alt.css"><link rel=icon href=i.ico><template><img src=t.png></template><img src="p.png"><img src="data:image/png;base64,AA"><img src="s.png" srcset="w400.png 400w, w1200.png 1200w" sizes="100vw">"#,
+            1000.0,
         );
         assert_eq!(d.base.as_deref(), Some("https://x.test/a/"));
         assert_eq!(d.styles, vec!["s.css".to_owned()]);
-        assert_eq!(d.images, vec!["p.png".to_owned()]);
+        // the srcset candidate the image pass will load, not `src` (else it is fetched twice)
+        assert_eq!(d.images, vec!["p.png".to_owned(), "w1200.png".to_owned()]);
     }
 
     #[test]

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Alnilam — CSS Grid demo</title>
+<style>
+  body { margin: 0; font-family: sans-serif; color: #1b1b1b; background: #f4f5f7 }
+  .page {
+    display: grid;
+    grid-template-columns: 220px minmax(0, 1fr) 200px;
+    grid-template-rows: auto 1fr auto;
+    grid-template-areas:
+      "head head head"
+      "nav  main toc"
+      "foot foot foot";
+    gap: 12px;
+    min-height: 100vh;
+  }
+  header { grid-area: head; background: #1d3557; color: white; padding: 16px 24px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 16px }
+  header .logo { font-weight: bold; font-size: 22px }
+  header nav { justify-self: end; color: #a8dadc }
+  aside.nav { grid-area: nav; background: white; padding: 12px 16px; border-right: 3px solid #e63946 }
+  aside.nav a { display: block; padding: 4px 0; color: #1d3557 }
+  main { grid-area: main; background: white; padding: 16px 24px }
+  aside.toc { grid-area: toc; background: #eef2f7; padding: 12px 16px; font-size: 14px }
+  footer { grid-area: foot; background: #1d3557; color: #cdd6e0; padding: 12px 24px; text-align: center }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; margin: 16px 0 }
+  .card { background: #a8dadc; padding: 12px; border-radius: 6px }
+  .card.wide { grid-column: span 2; background: #457b9d; color: white }
+  .gallery { display: grid; grid-template-columns: repeat(4, 1fr); grid-auto-rows: 60px; gap: 6px }
+  .gallery div { background: #e9c46a }
+  .gallery .big { grid-column: 1 / 3; grid-row: 1 / 3; background: #f4a261 }
+  .gallery .tall { grid-row: span 2; background: #2a9d8f }
+  .gallery .end { grid-column: -2 / -1; background: #e76f51 }
+  .center { display: grid; place-items: center; height: 80px; background: #1d3557; color: white; margin-top: 16px }
+  dl.props { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px }
+  dl.props dt { font-weight: bold }
+  dl.props dd { margin: 0 }
+</style>
+</head>
+<body>
+<div class="page">
+  <header><span class="logo">Alnilam</span><span>CSS Grid Layout</span><nav>Docs · Blog · About</nav></header>
+  <aside class="nav">
+    <a href="#">Overview</a><a href="#">Track sizing</a><a href="#">Placement</a><a href="#">Areas</a><a href="#">Alignment</a>
+  </aside>
+  <main>
+    <h1>CSS Grid in Alnilam 0.5</h1>
+    <p>This page is laid out entirely with <code>display: grid</code>: the page shell uses
+       <code>grid-template-areas</code>, the cards use <code>repeat(auto-fill, minmax(160px, 1fr))</code>,
+       and the gallery mixes line numbers, negative lines and spans.</p>
+    <div class="cards">
+      <div class="card">Fixed &amp; fr tracks</div>
+      <div class="card wide">Spanning two columns</div>
+      <div class="card">minmax()</div>
+      <div class="card">auto-fill</div>
+      <div class="card">gap</div>
+    </div>
+    <div class="gallery">
+      <div class="big"></div><div></div><div class="tall"></div><div></div><div></div><div class="end"></div><div></div>
+    </div>
+    <div class="center">place-items: center</div>
+    <h2>Properties</h2>
+    <dl class="props">
+      <dt>grid-template-columns</dt><dd>px, %, fr, auto, min/max-content, minmax(), fit-content(), repeat()</dd>
+      <dt>grid-area</dt><dd>named areas, line numbers, span</dd>
+      <dt>grid-auto-flow</dt><dd>row, column, dense</dd>
+    </dl>
+  </main>
+  <aside class="toc"><b>On this page</b><br>Track sizing<br>Placement<br>Alignment</aside>
+  <footer>Rendered by the Alnilam engine</footer>
+</div>
+</body>
+</html>

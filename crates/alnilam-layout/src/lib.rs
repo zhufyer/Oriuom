@@ -14,6 +14,11 @@
 //!   `flex-grow` / `flex-shrink` / `flex-basis`, `gap`, `order`, auto margins, RTL
 //! * Tables: column widths from max-content, `colspan`, `border-spacing`, row backgrounds, cell vertical alignment
 //! * `position: relative` offsets; `absolute` / `fixed` laid out out-of-flow near their static position
+//!   (`fixed` against the viewport at the current scroll offset)
+//! * `position: sticky`: offset against the nearest scroll container (or the viewport at
+//!   [`Viewport::scroll_y`]), constrained to its containing block
+//! * stacking contexts (positioned `z-index`, `fixed`/`sticky`, `opacity < 1`, `transform`) with
+//!   CSS 2.1 Appendix E paint order; group opacity; `transform` translate/scale
 //! * `overflow: hidden` clipping, `visibility: hidden`
 #![forbid(unsafe_code)]
 
@@ -22,7 +27,9 @@ use std::sync::Arc;
 
 use alnilam_css::Color;
 use alnilam_dom::{Document, NodeData, NodeId};
-use alnilam_style::{Align, ComputedStyle, Direction, Display, FlexDirection, Float, Justify, ListStyle, Position, StyleMap, TextAlign, VerticalAlign};
+use alnilam_style::{Align, ComputedStyle, Dim, Direction, Display, FlexDirection, Float, Justify, ListStyle, Position, StyleMap, TextAlign, VerticalAlign};
+mod grid;
+
 pub use alnilam_text::{bidi_levels, visual_order, ApproxMetrics, FontMetrics};
 
 /// An immutable string slice into a shared buffer: every word of one inline formatting context
@@ -141,11 +148,35 @@ pub enum Fragment {
     },
     ClipEnd,
     /// Internal stacking marker: the `Box` just before it and everything up to the matching
-    /// `LayerEnd` form a positioned layer painted in `z` order. Never present in a [`LayoutResult`].
+    /// `LayerEnd` form a positioned layer painted in `z` order. A `context` layer is a stacking
+    /// context: its descendant layers are ordered inside it; the descendants of a non-context layer
+    /// (positioned, `z-index: auto`) join the enclosing context. Never present in a [`LayoutResult`].
     LayerStart {
         z: i32,
+        context: bool,
+        opacity: f32,
     },
     LayerEnd,
+    /// Everything up to the matching `OpacityEnd` is composited as one group with `alpha`.
+    OpacityStart {
+        alpha: f32,
+    },
+    OpacityEnd,
+    /// Internal marker: the `Box` just before it (a `position: sticky` element) and everything up
+    /// to the matching `StickyEnd` are shifted once layout is complete. Never present in a [`LayoutResult`].
+    StickyStart {
+        node: NodeId,
+        /// top, right, bottom, left
+        inset: [Option<Dim>; 4],
+    },
+    StickyEnd,
+    /// Internal marker: an absolutely positioned box laid out at its containing block that belongs
+    /// to the stacking context of `ctx` (an `opacity`/`transform` element between the box and its
+    /// containing block); moved into that context's layer once layout is complete.
+    ReparentStart {
+        ctx: NodeId,
+    },
+    ReparentEnd,
 }
 
 impl Fragment {
@@ -159,18 +190,256 @@ impl Fragment {
                 *x += dx;
                 *y += dy;
             }
-            Fragment::ClipEnd | Fragment::LayerStart { .. } | Fragment::LayerEnd => {}
+            Fragment::ClipEnd
+            | Fragment::LayerStart { .. }
+            | Fragment::LayerEnd
+            | Fragment::OpacityStart { .. }
+            | Fragment::OpacityEnd
+            | Fragment::StickyStart { .. }
+            | Fragment::StickyEnd
+            | Fragment::ReparentStart { .. }
+            | Fragment::ReparentEnd => {}
+        }
+    }
+
+    /// Scale about `(ox, oy)` (a `transform: scale()`); negative factors mirror the geometry only.
+    fn scale(&mut self, ox: f32, oy: f32, sx: f32, sy: f32) {
+        let sr = |r: &mut Rect| {
+            let (x0, x1) = (ox + (r.x - ox) * sx, ox + (r.x + r.w - ox) * sx);
+            let (y0, y1) = (oy + (r.y - oy) * sy, oy + (r.y + r.h - oy) * sy);
+            *r = Rect {
+                x: x0.min(x1),
+                y: y0.min(y1),
+                w: (x1 - x0).abs(),
+                h: (y1 - y0).abs(),
+            };
+        };
+        match self {
+            Fragment::Box { border_box, border, .. } => {
+                sr(border_box);
+                border[0] *= sy.abs();
+                border[2] *= sy.abs();
+                border[1] *= sx.abs();
+                border[3] *= sx.abs();
+            }
+            Fragment::Image { rect, .. } | Fragment::ClipStart { rect } => sr(rect),
+            Fragment::Text { x, y, font_size, width, .. } => {
+                *x = ox + (*x - ox) * sx;
+                *y = oy + (*y - oy) * sy;
+                if sx < 0.0 {
+                    *x -= *width * sx.abs();
+                }
+                *font_size *= sy.abs();
+                *width *= sx.abs();
+            }
+            _ => {}
         }
     }
 }
 
-/// Reorder fragments into paint order (CSS 2.1 Appendix E, simplified): inside each positioned
-/// layer or clip, child layers with negative `z-index` paint right after its background, the rest
-/// after its in-flow content, ordered by `z-index` then tree order. Strips the layer markers.
+/// The viewport a page is laid out for: its size and the vertical scroll offset at which it is
+/// rendered (`position: fixed` and `position: sticky` depend on it).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub width: f32,
+    /// `f32::INFINITY` when unknown (no bottom-anchored fixed/sticky constraints).
+    pub height: f32,
+    pub scroll_y: f32,
+}
+
+impl Viewport {
+    pub fn new(width: f32, height: f32) -> Self {
+        Viewport { width, height, scroll_y: 0.0 }
+    }
+}
+
+/// Move absolutely positioned boxes into the stacking context they belong to (see
+/// [`Fragment::ReparentStart`]) and strip the markers.
+fn reparent_into_contexts(frags: &mut Vec<Fragment>) {
+    let mut guard = 0;
+    while let Some(a) = frags.iter().position(|f| matches!(f, Fragment::ReparentStart { .. })) {
+        guard += 1;
+        if guard > 10_000 {
+            break;
+        }
+        let Fragment::ReparentStart { ctx } = frags[a] else { break };
+        let mut depth = 0;
+        let mut b = frags.len() - 1;
+        for (j, f) in frags.iter().enumerate().skip(a) {
+            match f {
+                Fragment::ReparentStart { .. } => depth += 1,
+                Fragment::ReparentEnd => {
+                    depth -= 1;
+                    if depth == 0 {
+                        b = j;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut range: Vec<Fragment> = frags.drain(a..=b).collect();
+        if matches!(range.last(), Some(Fragment::ReparentEnd)) {
+            range.pop();
+        }
+        range.remove(0);
+        // the context's layer: a LayerStart right after the context's own box
+        let start =
+            (1..frags.len()).find(|&k| matches!(frags[k], Fragment::LayerStart { .. }) && matches!(frags[k - 1], Fragment::Box { node, .. } if node == ctx));
+        let end = start.and_then(|k| {
+            let mut d = 0;
+            for (j, f) in frags.iter().enumerate().skip(k) {
+                match f {
+                    Fragment::LayerStart { .. } => d += 1,
+                    Fragment::LayerEnd => {
+                        d -= 1;
+                        if d == 0 {
+                            return Some(j);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        });
+        let at = end.unwrap_or(a.min(frags.len()));
+        frags.splice(at..at, range);
+    }
+    frags.retain(|f| !matches!(f, Fragment::ReparentStart { .. } | Fragment::ReparentEnd));
+}
+
+/// Resolve `position: sticky` offsets (CSS Positioned Layout 3 §3.4) and strip the sticky markers.
+///
+/// The sticky view rectangle is the padding box of the nearest scroll container (`overflow` other
+/// than `visible`, at scroll offset 0) or else the viewport at `vp.scroll_y`, inset by `top`/`right`/
+/// `bottom`/`left`; the box is shifted to stay inside it, but never out of its containing block.
+fn apply_sticky(frags: &mut Vec<Fragment>, doc: &Document, styles: &StyleMap, vp: &Viewport) {
+    if !frags.iter().any(|f| matches!(f, Fragment::StickyStart { .. })) {
+        return;
+    }
+    let border_box = |frags: &[Fragment], i: usize| match frags.get(i) {
+        Some(Fragment::Box { node, border_box, border, .. }) => Some((*node, *border_box, *border)),
+        _ => None,
+    };
+    let mut i = 0;
+    while i < frags.len() {
+        let Fragment::StickyStart { node, inset } = frags[i] else {
+            i += 1;
+            continue;
+        };
+        // matching end
+        let mut depth = 0;
+        let mut end = frags.len();
+        for (j, f) in frags.iter().enumerate().skip(i) {
+            match f {
+                Fragment::StickyStart { .. } => depth += 1,
+                Fragment::StickyEnd => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = j;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let own = i.checked_sub(1).and_then(|k| border_box(frags, k)).filter(|b| b.0 == node);
+        if let Some((_, r, _)) = own {
+            let mut ancestors = Vec::new();
+            let mut cur = doc.get(node).parent;
+            while let Some(a) = cur {
+                ancestors.push(a);
+                cur = doc.get(a).parent;
+            }
+            // nearest ancestor boxes: emitted before the sticky box, nearest last
+            let find = |want: &dyn Fn(NodeId) -> bool| -> Option<(NodeId, Rect, [f32; 4])> {
+                (0..i - 1)
+                    .rev()
+                    .filter_map(|k| border_box(frags, k))
+                    .find(|b| ancestors.contains(&b.0) && want(b.0))
+            };
+            let st = |n: NodeId| styles.get(n);
+            let cb = find(&|n| st(n).is_some_and(|s| !s.display_contents)).map(|(n, b, bw)| {
+                let p = st(n).map(|s| s.padding).unwrap_or([0.0; 4]);
+                Rect {
+                    x: b.x + bw[3] + p[3],
+                    y: b.y + bw[0] + p[0],
+                    w: (b.w - bw[1] - bw[3] - p[1] - p[3]).max(0.0),
+                    h: (b.h - bw[0] - bw[2] - p[0] - p[2]).max(0.0),
+                }
+            });
+            // the nearest scroll container among the ancestors (the root scrolls with the viewport)
+            let scroller = ancestors
+                .iter()
+                .take(ancestors.len().saturating_sub(2))
+                .find(|&&a| st(a).is_some_and(|s| s.overflow_hidden))
+                .copied();
+            let view = match scroller.and_then(|sc| find(&|n| n == sc)) {
+                Some((_, b, bw)) => Rect {
+                    x: b.x + bw[3],
+                    y: b.y + bw[0],
+                    w: (b.w - bw[1] - bw[3]).max(0.0),
+                    h: (b.h - bw[0] - bw[2]).max(0.0),
+                },
+                None => Rect {
+                    x: 0.0,
+                    y: vp.scroll_y,
+                    w: vp.width,
+                    h: vp.height,
+                },
+            };
+            let m = st(node).map(|s| s.margin.map(nz)).unwrap_or([0.0; 4]);
+            let ins = |k: usize, base: f32| inset[k].map(|d| d.resolve(if base.is_finite() { base } else { 0.0 }));
+            // one axis: (box start, box size, view start, view size, inset start, inset end,
+            //            containing block start, containing block size, margin start, margin end)
+            #[allow(clippy::too_many_arguments)]
+            fn shift(b0: f32, bs: f32, v0: f32, vs: f32, i0: Option<f32>, i1: Option<f32>, c0: f32, cs: f32, m0: f32, m1: f32) -> f32 {
+                let mut d = 0.0f32;
+                if let Some(i1) = i1.filter(|_| vs.is_finite()) {
+                    let limit = v0 + vs - i1;
+                    if b0 + bs > limit {
+                        // move up, but not above the containing block
+                        d = (limit - (b0 + bs)).max((c0 + m0 - b0).min(0.0));
+                    }
+                }
+                if let Some(i0) = i0 {
+                    let limit = v0 + i0;
+                    if b0 + d < limit {
+                        // move down, but not past the end of the containing block (start wins)
+                        d = (limit - b0).min((c0 + cs - m1 - (b0 + bs)).max(0.0));
+                    }
+                }
+                d
+            }
+            let (dx, dy) = match cb {
+                Some(c) => (
+                    shift(r.x, r.w, view.x, view.w, ins(3, view.w), ins(1, view.w), c.x, c.w, m[3], m[1]),
+                    shift(r.y, r.h, view.y, view.h, ins(0, view.h), ins(2, view.h), c.y, c.h, m[0], m[2]),
+                ),
+                None => (0.0, 0.0),
+            };
+            if dx != 0.0 || dy != 0.0 {
+                let stop = end.min(frags.len());
+                for f in &mut frags[i - 1..stop] {
+                    f.translate(dx, dy);
+                }
+            }
+        }
+        i += 1;
+    }
+    frags.retain(|f| !matches!(f, Fragment::StickyStart { .. } | Fragment::StickyEnd));
+}
+
+/// Reorder fragments into paint order (CSS 2.1 Appendix E, simplified): inside each stacking
+/// context (or clip), descendant layers with negative `z-index` paint right after its background,
+/// the rest after its in-flow content, ordered by `z-index` then tree order. Layers of positioned
+/// `z-index: auto` boxes are not contexts: their own descendant layers are ordered in the enclosing
+/// context. A context with `opacity < 1` is wrapped in an opacity group. Strips the layer markers.
 fn stack_layers(frags: Vec<Fragment>) -> Vec<Fragment> {
     if !frags.iter().any(|f| matches!(f, Fragment::LayerStart { .. })) {
         return frags;
     }
+    /// (z, tree order, fragments)
     type Layer = (i32, usize, Vec<Fragment>);
     fn finish(mut own: Vec<Fragment>, mut layers: Vec<Layer>) -> Vec<Fragment> {
         if layers.is_empty() {
@@ -185,38 +454,49 @@ fn stack_layers(frags: Vec<Fragment>) -> Vec<Fragment> {
         own.extend(pos.into_iter().flat_map(|l| l.2));
         own
     }
-    fn group(it: &mut std::vec::IntoIter<Fragment>, own: Vec<Fragment>, seq: &mut usize) -> Vec<Fragment> {
+    /// Returns the group's fragments and, for a non-context layer, the descendant layers that
+    /// escape to the enclosing stacking context.
+    fn group(it: &mut std::vec::IntoIter<Fragment>, own: Vec<Fragment>, seq: &mut usize, context: bool) -> (Vec<Fragment>, Vec<Layer>) {
         let mut own = own;
         let mut layers: Vec<Layer> = Vec::new();
         while let Some(f) = it.next() {
             match f {
-                Fragment::LayerStart { z } => {
-                    let head: Vec<Fragment> = own.pop().into_iter().collect();
-                    let inner = group(it, head, seq);
+                Fragment::LayerStart { z, context: ctx, opacity } => {
+                    // tree order is the order layers *start* in (a parent before its descendants)
                     *seq += 1;
-                    layers.push((z, *seq, inner));
+                    let order = *seq;
+                    let head: Vec<Fragment> = own.pop().into_iter().collect();
+                    let (mut inner, escaped) = group(it, head, seq, ctx);
+                    if opacity < 1.0 {
+                        inner.insert(0, Fragment::OpacityStart { alpha: opacity });
+                        inner.push(Fragment::OpacityEnd);
+                    }
+                    layers.push((z, order, inner));
+                    layers.extend(escaped);
                 }
-                Fragment::LayerEnd => return finish(own, layers),
+                Fragment::LayerEnd => {
+                    return if context { (finish(own, layers), Vec::new()) } else { (own, layers) };
+                }
                 Fragment::ClipStart { .. } => {
-                    let inner = group(it, vec![f], seq);
+                    let (inner, _) = group(it, vec![f], seq, true);
                     own.extend(inner);
                 }
                 Fragment::ClipEnd => {
                     let mut v = finish(own, layers);
                     v.push(Fragment::ClipEnd);
-                    return v;
+                    return (v, Vec::new());
                 }
                 f => own.push(f),
             }
         }
-        finish(own, layers)
+        (finish(own, layers), Vec::new())
     }
     let mut seq = 0;
     let mut it = frags.into_iter();
     let mut out = Vec::new();
     // top level: unbalanced ends (should not happen) simply continue
     loop {
-        out.extend(group(&mut it, Vec::new(), &mut seq));
+        out.extend(group(&mut it, Vec::new(), &mut seq, true).0);
         if it.len() == 0 {
             break;
         }
@@ -247,7 +527,15 @@ pub fn layout(doc: &Document, styles: &StyleMap, viewport_w: f32, fm: &dyn FontM
 }
 
 pub fn layout_with_images(doc: &Document, styles: &StyleMap, viewport_w: f32, fm: &dyn FontMetrics, images: &IntrinsicSizes) -> LayoutResult {
+    layout_in_viewport(doc, styles, &Viewport::new(viewport_w, f32::INFINITY), fm, images)
+}
+
+/// Lay out for a viewport of known size, rendered at `vp.scroll_y` (fixed and sticky boxes are
+/// placed for that scroll offset).
+pub fn layout_in_viewport(doc: &Document, styles: &StyleMap, vp: &Viewport, fm: &dyn FontMetrics, images: &IntrinsicSizes) -> LayoutResult {
+    let viewport_w = vp.width;
     let mut cx = Ctx {
+        vp: *vp,
         doc,
         styles,
         fm,
@@ -278,8 +566,13 @@ pub fn layout_with_images(doc: &Document, styles: &StyleMap, viewport_w: f32, fm
     for e in rest {
         cx.abs_box(e.node, icb, e.static_x, e.static_y, e.static_w);
     }
+    let mut out = cx.out;
+    if out.iter().any(|f| matches!(f, Fragment::ReparentStart { .. })) {
+        reparent_into_contexts(&mut out);
+    }
+    apply_sticky(&mut out, doc, styles, vp);
     LayoutResult {
-        fragments: stack_layers(cx.out),
+        fragments: stack_layers(out),
         content_height: flow.max(cx.max_bottom),
     }
 }
@@ -327,6 +620,7 @@ struct BlockOut {
 }
 
 struct Ctx<'a> {
+    vp: Viewport,
     doc: &'a Document,
     styles: &'a StyleMap,
     fm: &'a dyn FontMetrics,
@@ -524,6 +818,24 @@ impl<'a> Ctx<'a> {
         self.styles.get(n)
     }
 
+    /// Children of `n` with `display: contents` elements replaced by their own children (recursively).
+    fn flat_children(&self, n: NodeId) -> std::borrow::Cow<'a, [NodeId]> {
+        let doc = self.doc;
+        let kids = &doc.get(n).children;
+        if !kids.iter().any(|&c| self.style(c).is_some_and(|s| s.display_contents)) {
+            return std::borrow::Cow::Borrowed(kids.as_slice());
+        }
+        let mut out = Vec::with_capacity(kids.len());
+        for &c in kids {
+            if self.style(c).is_some_and(|s| s.display_contents && s.display != Display::None) && doc.element(c).is_some() {
+                out.extend(self.flat_children(c).iter().copied());
+            } else {
+                out.push(c);
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     /// In-flow block-level box?
     fn is_block(&self, n: NodeId) -> bool {
         self.style(n).is_some_and(|s| s.display.is_block_level() && !s.out_of_flow()) && !matches!(self.doc.get(n).data, NodeData::Text(_))
@@ -540,7 +852,14 @@ impl<'a> Ctx<'a> {
             || s.out_of_flow()
             || matches!(
                 s.display,
-                Display::Flex | Display::InlineFlex | Display::InlineBlock | Display::Table | Display::TableCell | Display::TableCaption
+                Display::Flex
+                    | Display::InlineFlex
+                    | Display::Grid
+                    | Display::InlineGrid
+                    | Display::InlineBlock
+                    | Display::Table
+                    | Display::TableCell
+                    | Display::TableCaption
             )
     }
 
@@ -739,8 +1058,18 @@ impl<'a> Ctx<'a> {
         self.out.push(self.box_fragment(n, s));
         let positioned = s.position != Position::Static;
         let is_root = frag_index == 0 && self.iso == 0 || self.doc.tag(n) == Some("html");
-        if positioned && !is_root {
-            self.out.push(Fragment::LayerStart { z: s.z_index.unwrap_or(0) });
+        // a layer of its own: positioned boxes, and every stacking context (opacity, transform)
+        let layered = (positioned || s.stacking_context()) && !is_root;
+        let sticky = s.position == Position::Sticky && !is_root && s.inset.iter().any(Option::is_some);
+        if sticky {
+            self.out.push(Fragment::StickyStart { node: n, inset: s.inset });
+        }
+        if layered {
+            self.out.push(Fragment::LayerStart {
+                z: s.z_index.unwrap_or(0),
+                context: s.stacking_context(),
+                opacity: s.opacity,
+            });
         }
         // a BFC root contains its floats and is not affected by outside ones
         let saved_floats = if bfc_root {
@@ -803,6 +1132,9 @@ impl<'a> Ctx<'a> {
             cursor += rh;
         } else if s.display.is_flex() {
             let h = self.flex(n, s, content_x, content_y, content_w);
+            cursor += h;
+        } else if s.display.is_grid() {
+            let h = self.grid(n, s, content_x, content_y, content_w);
             cursor += h;
         } else if s.display == Display::Table {
             let h = self.table(n, s, content_x, content_y, content_w);
@@ -895,12 +1227,12 @@ impl<'a> Ctx<'a> {
         if let Fragment::Box { border_box, .. } = &mut self.out[frag_index] {
             *border_box = rect;
         }
-        if positioned && !is_root && own_floats && self.float_frags.len() > float_mark {
+        if layered && own_floats && self.float_frags.len() > float_mark {
             // a positioned box paints as a unit: floats inside it stay in its layer
             let f = self.float_frags.split_off(float_mark);
             self.out.extend(f);
         }
-        if positioned || is_root {
+        if positioned || is_root || s.transform.is_some() {
             // this box is the containing block of absolutely positioned descendants: its padding box
             let pad = Rect {
                 x: bx + bw[3],
@@ -934,8 +1266,23 @@ impl<'a> Ctx<'a> {
                 self.translate_from(frag_index, dx, dy);
             }
         }
-        if positioned && !is_root {
+        if let Some(tf) = s.transform.filter(|_| !is_root) {
+            if tf.sx != 1.0 || tf.sy != 1.0 {
+                // transform-origin: 50% 50% of the border box
+                if let Some(Fragment::Box { border_box: r, .. }) = self.out.get(frag_index) {
+                    let (ox, oy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                    for f in &mut self.out[frag_index..] {
+                        f.scale(ox, oy, tf.sx, tf.sy);
+                    }
+                }
+            }
+            self.translate_from(frag_index, tf.tx.resolve(border_w), tf.ty.resolve(border_h));
+        }
+        if layered {
             self.out.push(Fragment::LayerEnd);
+        }
+        if sticky {
+            self.out.push(Fragment::StickyEnd);
         }
         BlockOut { border_h, bottom }
     }
@@ -986,11 +1333,14 @@ impl<'a> Ctx<'a> {
         }
         // lay out at the origin to learn the size
         let saved = std::mem::take(&mut self.out);
+        // abs boxes queued by the enclosing inline content stay with it (not this isolated subtree)
+        let outer_abs_queue = std::mem::take(&mut self.abs_queue);
         self.iso += 1;
         let r = self.block(n, 0.0, mt, cw, None, true);
         self.flush_abs_queue();
         self.flush_isolated();
         self.iso -= 1;
+        self.abs_queue.extend(outer_abs_queue);
         let frags = std::mem::replace(&mut self.out, saved);
         let (bx0, bw) = match frags.first() {
             Some(Fragment::Box { border_box, .. }) => (border_box.x, border_box.w),
@@ -1047,15 +1397,27 @@ impl<'a> Ctx<'a> {
         k
     }
 
+    /// Nearest transformed ancestor of `n` (which contains even `fixed` descendants).
+    fn containing_block_any(&self, n: NodeId) -> Option<NodeId> {
+        let mut cur = self.doc.get(n).parent;
+        while let Some(p) = cur {
+            if self.style(p).is_some_and(|s| s.transform.is_some()) {
+                return Some(p);
+            }
+            cur = self.doc.get(p).parent;
+        }
+        None
+    }
+
     /// Nearest ancestor that is the containing block of absolutely positioned `n`
     /// (`None` = the initial containing block).
     fn containing_block(&self, n: NodeId) -> Option<NodeId> {
         if self.style(n).is_some_and(|s| s.position == Position::Fixed) {
-            return None;
+            return self.containing_block_any(n);
         }
         let mut cur = self.doc.get(n).parent;
         while let Some(p) = cur {
-            if self.style(p).is_some_and(|s| s.position != Position::Static) {
+            if self.style(p).is_some_and(|s| s.position != Position::Static || s.transform.is_some()) {
                 return Some(p);
             }
             cur = self.doc.get(p).parent;
@@ -1086,6 +1448,18 @@ impl<'a> Ctx<'a> {
         if s.display == Display::None {
             return;
         }
+        // `fixed` boxes without a transformed ancestor are placed against the viewport, at the
+        // scroll offset the page is rendered at
+        let cb = if s.position == Position::Fixed && self.vp.height.is_finite() && self.containing_block_any(n).is_none() {
+            Rect {
+                x: 0.0,
+                y: self.vp.scroll_y,
+                w: self.vp.width,
+                h: self.vp.height,
+            }
+        } else {
+            cb
+        };
         let extra = s.h_extra();
         let (ml, mr, mt, mb) = (nz(s.margin[3]), nz(s.margin[1]), nz(s.margin[0]), nz(s.margin[2]));
         let cb_w = cb.w;
@@ -1111,6 +1485,10 @@ impl<'a> Ctx<'a> {
             Some(t) => cb.y + t.resolve(cb.h) + mt,
             None => static_y + mt,
         };
+        let ctx = self.context_between(n);
+        if let Some(ctx) = ctx {
+            self.out.push(Fragment::ReparentStart { ctx });
+        }
         let start = self.out.len();
         let r = self.block(n, x, y, w, Some(w), true);
         let mut bottom = y + r.border_h;
@@ -1120,6 +1498,26 @@ impl<'a> Ctx<'a> {
             bottom = target + r.border_h;
         }
         self.max_bottom = self.max_bottom.max(bottom);
+        if ctx.is_some() {
+            self.out.push(Fragment::ReparentEnd);
+        }
+    }
+
+    /// Nearest stacking-context ancestor of absolutely positioned `n` that lies below its
+    /// containing block (an `opacity` element, say): `n` paints inside that context.
+    fn context_between(&self, n: NodeId) -> Option<NodeId> {
+        let cb = self.containing_block(n);
+        let mut cur = self.doc.get(n).parent;
+        while let Some(p) = cur {
+            if Some(p) == cb || self.doc.tag(p) == Some("html") {
+                return None;
+            }
+            if self.style(p).is_some_and(|s| s.stacking_context()) {
+                return Some(p);
+            }
+            cur = self.doc.get(p).parent;
+        }
+        None
     }
 
     /// Static positions are now known: hand queued absolute boxes to their containing blocks.
@@ -1201,13 +1599,19 @@ impl<'a> Ctx<'a> {
                         return w + margins;
                     }
                 }
+                if s.display.is_grid() {
+                    let inner = Self::clamp_w(s, self.grid_max_content(n, s), 0.0);
+                    return inner + extra + margins;
+                }
                 let kids = &self.doc.get(n).children;
                 let flex_row = s.display.is_flex() && matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
                 let inner = if flex_row || s.display == Display::TableRow {
                     let mut sum = 0.0;
                     let mut count = 0;
                     for &c in kids {
-                        if self.style(c).is_some_and(|cs| cs.display != Display::None && !cs.out_of_flow()) {
+                        // text nodes carry their parent's style (including its `position`)
+                        let oof = self.doc.element(c).is_some() && self.style(c).is_some_and(|cs| cs.out_of_flow());
+                        if self.style(c).is_some_and(|cs| cs.display != Display::None) && !oof {
                             let w = self.max_content(c);
                             if w > 0.0 {
                                 count += 1;
@@ -1221,9 +1625,11 @@ impl<'a> Ctx<'a> {
                     let (mut line, mut best) = (0.0f32, 0.0f32);
                     let is_table = s.display == Display::Table;
                     for &c in kids {
-                        if self
-                            .style(c)
-                            .is_some_and(|cs| cs.out_of_flow() || (is_table && cs.display == Display::TableCaption))
+                        // text nodes carry their parent's style (including its `position`): only elements are out of flow
+                        if self.doc.element(c).is_some()
+                            && self
+                                .style(c)
+                                .is_some_and(|cs| cs.out_of_flow() || (is_table && cs.display == Display::TableCaption))
                         {
                             continue;
                         }
@@ -1269,11 +1675,14 @@ impl<'a> Ctx<'a> {
             Self::clamp_w(s, content, avail_w) + extra
         };
         let saved = std::mem::take(&mut self.out);
+        // abs boxes queued by the enclosing inline content stay with it (not this isolated subtree)
+        let outer_abs_queue = std::mem::take(&mut self.abs_queue);
         self.iso += 1;
         let r = self.block(n, ml, mt, avail_w, Some(border_w), true);
         self.flush_abs_queue();
         self.flush_isolated();
         self.iso -= 1;
+        self.abs_queue.extend(outer_abs_queue);
         let frags = std::mem::replace(&mut self.out, saved);
         (frags, ml + border_w + mr, mt + r.border_h + mb)
     }
@@ -1374,11 +1783,14 @@ impl<'a> Ctx<'a> {
                 self.push_item(col, n, ItemKind::Break, st, false);
                 let saved = std::mem::take(&mut self.out);
                 let mt = nz(st.margin[0]);
+                // abs boxes queued by the enclosing inline content stay with it (not this isolated subtree)
+                let outer_abs_queue = std::mem::take(&mut self.abs_queue);
                 self.iso += 1;
                 let r = self.block(n, 0.0, mt, avail_w, None, true);
                 self.flush_abs_queue();
                 self.flush_isolated();
                 self.iso -= 1;
+                self.abs_queue.extend(outer_abs_queue);
                 let frags = std::mem::replace(&mut self.out, saved);
                 let h = mt + r.border_h + nz(st.margin[2]);
                 self.push_item(col, n, ItemKind::Atomic { frags, w: avail_w, h }, st, false);
@@ -1871,7 +2283,7 @@ impl<'a> Ctx<'a> {
         let column = matches!(s.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse);
         let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
         let mut items: Vec<FlexItem> = Vec::new();
-        let kids = &doc.get(n).children;
+        let kids = self.flat_children(n);
         let mut i = 0;
         while i < kids.len() {
             let c = kids[i];
@@ -2045,7 +2457,7 @@ impl<'a> Ctx<'a> {
             };
             let k = line.len() as f32;
             let (mut pos, between) = match s.justify_content {
-                Justify::Start => (0.0, 0.0),
+                Justify::Start | Justify::Stretch => (0.0, 0.0),
                 Justify::End => (free, 0.0),
                 Justify::Center => (free / 2.0, 0.0),
                 Justify::SpaceBetween if k > 1.0 => (0.0, free / (k - 1.0)),
@@ -2166,7 +2578,7 @@ impl<'a> Ctx<'a> {
             if free > 0.0 {
                 let k = items.len().max(1) as f32;
                 let (first, between) = match s.justify_content {
-                    Justify::Start => (0.0, 0.0),
+                    Justify::Start | Justify::Stretch => (0.0, 0.0),
                     Justify::End => (free, 0.0),
                     Justify::Center => (free / 2.0, 0.0),
                     Justify::SpaceBetween if k > 1.0 => (0.0, free / (k - 1.0)),
@@ -2816,5 +3228,217 @@ mod tests {
                 .expect("box")
         };
         assert!(pos(300.0) < pos(21.0), "float paints after the positioned container's background");
+    }
+
+    fn run_vp(html: &str, vp: Viewport) -> LayoutResult {
+        let d = Document::parse(html);
+        let mut e = StyleEngine::default();
+        for s in author_sheets(&d) {
+            e.add_sheet(s);
+        }
+        let m = e.compute(&d);
+        layout_in_viewport(&d, &m, &vp, &ApproxMetrics, &IntrinsicSizes::new())
+    }
+
+    /// Border box of the first box with this width.
+    fn box_w(r: &LayoutResult, w: f32) -> Rect {
+        boxes(r).into_iter().find(|b| b.w == w).unwrap_or_else(|| panic!("no box {w} wide"))
+    }
+
+    #[test]
+    fn sticky_follows_scroll_within_containing_block() {
+        let page = |container_h: u32| {
+            format!(
+                "<body style='margin:0'><div style='height:{container_h}px;width:500px'>\
+                 <div style='height:100px;width:401px'></div>\
+                 <div style='position:sticky;top:10px;height:50px;width:402px'><p style='width:403px;margin:0'>t</p></div>\
+                 </div><div style='height:3000px;width:404px'></div>"
+            )
+        };
+        let vp = |scroll_y: f32| Viewport {
+            width: 800.0,
+            height: 400.0,
+            scroll_y,
+        };
+        // not scrolled far enough: stays in flow
+        let r = run_vp(&page(1000), vp(50.0));
+        assert_eq!(box_w(&r, 402.0).y, 100.0);
+        // scrolled past it: pinned 10px below the viewport top, children move with it
+        let r = run_vp(&page(1000), vp(300.0));
+        assert_eq!(box_w(&r, 402.0).y, 310.0);
+        assert_eq!(box_w(&r, 403.0).y, 310.0);
+        assert_eq!(box_w(&r, 404.0).y, 1000.0, "later content is not affected");
+        // the containing block ends at 400: the box stops at its bottom edge
+        let r = run_vp(&page(400), vp(600.0));
+        assert_eq!(box_w(&r, 402.0).y, 350.0);
+        // the full-page render (scroll 0) leaves it in flow
+        let r = run(&page(1000), 800.0);
+        assert_eq!(box_w(&r, 402.0).y, 100.0);
+    }
+
+    #[test]
+    fn sticky_bottom_and_scroll_container() {
+        // bottom: 0 pins a box below the fold to the viewport bottom (not above its containing block)
+        let html = "<body style='margin:0'><div style='height:2000px'><div style='height:1500px;width:401px'></div>\
+            <div style='position:sticky;bottom:0;height:40px;width:402px'></div></div>";
+        let r = run_vp(
+            html,
+            Viewport {
+                width: 800.0,
+                height: 600.0,
+                scroll_y: 0.0,
+            },
+        );
+        assert_eq!(box_w(&r, 402.0).y, 560.0);
+        // inside an overflow container the container's box is the reference (it is not scrolled)
+        let html = "<body style='margin:0'><div style='height:500px;width:300px'></div>\
+            <div style='overflow:auto;height:200px;width:301px'><div style='height:20px'></div>\
+            <div style='position:sticky;top:0;height:30px;width:302px'></div></div>";
+        let r = run_vp(
+            html,
+            Viewport {
+                width: 800.0,
+                height: 600.0,
+                scroll_y: 1000.0,
+            },
+        );
+        assert_eq!(box_w(&r, 302.0).y, 520.0, "unaffected by the window scroll");
+        assert!(!r.fragments.iter().any(|f| matches!(f, Fragment::StickyStart { .. } | Fragment::StickyEnd)));
+    }
+
+    #[test]
+    fn fixed_uses_viewport_at_scroll_offset() {
+        let html = "<body style='margin:0'><div style='height:5000px'></div>\
+            <div style='position:fixed;bottom:0;left:0;height:30px;width:321px'></div>\
+            <div style='position:fixed;top:5px;right:0;height:10px;width:322px'></div>";
+        let r = run_vp(
+            html,
+            Viewport {
+                width: 1000.0,
+                height: 700.0,
+                scroll_y: 2000.0,
+            },
+        );
+        assert_eq!(box_w(&r, 321.0).y, 2670.0);
+        assert_eq!((box_w(&r, 322.0).x, box_w(&r, 322.0).y), (678.0, 2005.0));
+    }
+
+    #[test]
+    fn opacity_and_transform_create_stacking_contexts() {
+        let pos = |r: &LayoutResult, w: f32| {
+            r.fragments
+                .iter()
+                .position(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == w))
+                .unwrap_or_else(|| panic!("box {w}"))
+        };
+        // the z-index:10 child is confined to its opacity:0.5 parent's context (z 0), so the
+        // later z-index:1 sibling paints above it
+        let html = "<body style='margin:0'><div style='opacity:0.5;width:300px;height:50px'>\
+            <div style='position:relative;z-index:10;width:31px;height:10px'></div></div>\
+            <div style='position:relative;z-index:1;width:32px;height:10px'></div>";
+        let r = run(html, 400.0);
+        assert!(pos(&r, 31.0) < pos(&r, 32.0), "child of the opacity context paints below z-index 1");
+        // the group is wrapped in an opacity marker that encloses the child
+        let start = r
+            .fragments
+            .iter()
+            .position(|f| matches!(f, Fragment::OpacityStart { alpha } if (*alpha - 0.5).abs() < 1e-6));
+        let end = r.fragments.iter().position(|f| matches!(f, Fragment::OpacityEnd));
+        assert!(matches!((start, end), (Some(a), Some(b)) if a < pos(&r, 300.0) && pos(&r, 31.0) < b));
+        // without the opacity the same child escapes and wins with z-index 10
+        let r = run(&html.replace("opacity:0.5;", ""), 400.0);
+        assert!(pos(&r, 31.0) > pos(&r, 32.0));
+        assert!(!r.fragments.iter().any(|f| matches!(f, Fragment::OpacityStart { .. })));
+        // transform makes a context too
+        let r = run(&html.replace("opacity:0.5;", "transform:translateX(0px);"), 400.0);
+        assert!(pos(&r, 31.0) < pos(&r, 32.0));
+        // a positioned z-index:auto box is not a context: its z-index:-1 child paints beneath it
+        let html = "<body style='margin:0'><div style='position:relative;width:300px;height:50px;background:red'>\
+            <div style='position:absolute;z-index:-1;width:33px;height:10px'></div></div>";
+        let r = run(html, 400.0);
+        assert!(pos(&r, 33.0) < pos(&r, 300.0));
+        // …but with z-index:0 it is, and the child stays above its background
+        let r = run(&html.replace("position:relative;", "position:relative;z-index:0;"), 400.0);
+        assert!(pos(&r, 33.0) > pos(&r, 300.0));
+    }
+
+    #[test]
+    fn absolute_box_joins_opacity_context_below_its_containing_block() {
+        // the z-index:30 card's containing block is .stage, but it paints inside the opacity group
+        let html = "<body style='margin:0'><div style='position:relative;height:200px'>\
+            <div style='opacity:0.5'><div style='position:absolute;z-index:30;width:41px;height:20px'></div></div>\
+            <div style='position:absolute;z-index:2;width:42px;height:20px'></div></div>";
+        let r = run(html, 400.0);
+        let pos = |w: f32| {
+            r.fragments
+                .iter()
+                .position(|f| matches!(f, Fragment::Box { border_box, .. } if border_box.w == w))
+                .unwrap_or_else(|| panic!("box {w}"))
+        };
+        let start = r.fragments.iter().position(|f| matches!(f, Fragment::OpacityStart { .. }));
+        let end = r.fragments.iter().position(|f| matches!(f, Fragment::OpacityEnd));
+        assert!(matches!((start, end), (Some(a), Some(b)) if a < pos(41.0) && pos(41.0) < b), "inside the group");
+        assert!(pos(41.0) < pos(42.0), "z-index 30 is confined to the group (z 0) below z-index 2");
+        assert!(!r.fragments.iter().any(|f| matches!(f, Fragment::ReparentStart { .. } | Fragment::ReparentEnd)));
+    }
+
+    #[test]
+    fn absolute_shrink_to_fit_counts_its_own_text() {
+        // the text inside an absolutely positioned box shares its style (position: absolute) but is
+        // in flow inside it: the box must be as wide as the text, not just its padding
+        let html = "<body style='margin:0'><div style='position:relative;height:150px;width:600px'>\
+            <div style='position:absolute;left:50%;top:50%;padding:8px 12px'>centred text here</div></div>";
+        let r = run(html, 700.0);
+        let b = boxes(&r).into_iter().find(|b| b.x == 300.0).unwrap_or_else(|| panic!("abs box"));
+        assert!(b.w > 100.0, "shrink-to-fit width {}", b.w);
+        let t = texts(&r);
+        assert!(!t.is_empty() && t.iter().all(|w| w.2 == t[0].2), "one line: {t:?}");
+    }
+
+    #[test]
+    fn absolute_before_inline_block_uses_its_own_containing_block() {
+        // python.org news list: an absolutely positioned <time> followed by an inline-block link.
+        // The link is laid out in isolation; the <time> must not be captured by it.
+        let html = "<body style='margin:0'><ul style='margin:0;padding:0;width:400px'>\
+            <li style='position:relative;padding-left:112px;list-style:none'>\
+            <time style='position:absolute;top:50%;left:0;width:51px;height:10px;display:block'></time> \
+            <a style='display:inline-block;width:200px;height:60px'></a></li></ul>";
+        let r = run(html, 600.0);
+        let t = box_w(&r, 51.0);
+        assert_eq!(t.x, 0.0, "left: 0 of the li");
+        let li = box_w(&r, 400.0);
+        assert!((t.y - (li.y + li.h / 2.0)).abs() < 0.5, "top: 50% of the li ({t:?} in {li:?})");
+    }
+
+    #[test]
+    fn transform_translate_and_scale() {
+        let html = "<body style='margin:0'><div style='margin-left:100px;width:200px;height:100px;\
+            transform:translate(10px, 50%) scale(2)'><div style='width:50px;height:20px'></div></div>";
+        let r = run(html, 800.0);
+        // scale 2 about the centre (200, 50) then translate (10, 50): x 0..400 → +10, y -50..150 → +50
+        assert_eq!(
+            box_w(&r, 400.0),
+            Rect {
+                x: 10.0,
+                y: 0.0,
+                w: 400.0,
+                h: 200.0
+            }
+        );
+        assert_eq!(
+            box_w(&r, 100.0),
+            Rect {
+                x: 10.0,
+                y: 0.0,
+                w: 100.0,
+                h: 40.0
+            }
+        );
+        // percentages refer to the element's own size; layout of later content is unchanged
+        let html = "<body style='margin:0'><div style='width:200px;height:100px;transform:translate(-50%,-50%)'></div>\
+            <div style='width:201px;height:10px'></div>";
+        let r = run(html, 800.0);
+        assert_eq!((box_w(&r, 200.0).x, box_w(&r, 200.0).y), (-100.0, -50.0));
+        assert_eq!(box_w(&r, 201.0).y, 100.0);
     }
 }

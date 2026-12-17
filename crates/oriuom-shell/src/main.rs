@@ -1,11 +1,13 @@
 //! Oriuom shell — headless driver for the Alnilam engine.
 //!
 //!   oriuom-shell <page.html | http(s)://…> [out.png] [--width 1024] [--height 768] [--max-height 30000]
-//!                [--dark] [--hover ID]
+//!                [--dark] [--hover ID] [--no-stream] [--scroll-y N]
 //!   oriuom-shell --bench            (parser/pipeline throughput)
 //!
 //! `--height` is the viewport height (media queries, vh); the PNG covers the whole page up to
-//! `--max-height` pixels (default 30000, hard limit 60000).
+//! `--max-height` pixels (default 30000, hard limit 60000). Network pages are parsed while they
+//! download; `--no-stream` restores the download-then-parse path (for comparison). `--scroll-y N`
+//! renders just the viewport scrolled down by N pixels (fixed and sticky boxes placed for it).
 #![forbid(unsafe_code)]
 
 use alnilam_engine::{Engine, ENGINE_NAME, ENGINE_VERSION};
@@ -30,7 +32,7 @@ fn main() -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--width" | "--height" | "--hover" | "--max-height" => i += 2,
+            "--width" | "--height" | "--hover" | "--max-height" | "--scroll-y" => i += 2,
             a if a.starts_with("--") => i += 1,
             a => {
                 positional.push(a.to_owned());
@@ -46,6 +48,9 @@ fn main() -> ExitCode {
     engine.viewport_height = flag_value(&args, "--height").and_then(|v| v.parse().ok()).unwrap_or(768.0);
     engine.dark = args.iter().any(|a| a == "--dark");
     engine.hover_id = flag_value(&args, "--hover").map(str::to_owned);
+    engine.streaming = !args.iter().any(|a| a == "--no-stream");
+    let scroll: Option<f32> = flag_value(&args, "--scroll-y").and_then(|v| v.parse().ok());
+    engine.scroll_y = scroll.unwrap_or(0.0);
     let is_url = target.starts_with("http://") || target.starts_with("https://") || target.starts_with("file://");
     let mut page = if is_url {
         match engine.load_url(&target) {
@@ -70,7 +75,11 @@ fn main() -> ExitCode {
         p.timings.net_html = read;
         p
     };
-    let canvas = engine.raster(&mut page, max_h);
+    let canvas = if scroll.is_some() {
+        engine.raster_viewport(&mut page)
+    } else {
+        engine.raster(&mut page, max_h)
+    };
     if let Err(e) = std::fs::write(&out, canvas.encode_png()) {
         eprintln!("cannot write {out}: {e}");
         return ExitCode::FAILURE;
@@ -93,6 +102,15 @@ fn main() -> ExitCode {
         st.image_bytes / 1024,
         st.preloaded
     );
+    if let (Some(first), Some(done)) = (st.first_subresource_at, st.html_done_at) {
+        println!(
+            "streamed: first subresource requested at {:.0} ms, HTML complete at {:.0} ms ({} pieces, {} late fetches)",
+            first.as_secs_f64() * 1e3,
+            done.as_secs_f64() * 1e3,
+            st.html_chunks,
+            st.late_fetches
+        );
+    }
     for e in st.errors.iter().take(12) {
         println!("  warning: {e}");
     }
