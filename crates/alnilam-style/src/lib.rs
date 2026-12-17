@@ -532,7 +532,7 @@ impl ComputedStyle {
     /// Has a `background-image`?
     #[inline]
     pub fn has_bg_image(&self) -> bool {
-        self.bg.as_ref().is_some_and(|b| b.image.is_some())
+        self.bg.as_ref().is_some_and(|b| b.has_image())
     }
     /// Does this element establish a stacking context (CSS 2.1 Appendix E, CSS Positioned Layout 3)?
     /// Positioned with an integer `z-index`; `fixed` and `sticky` always; `opacity < 1`; any `transform`.
@@ -1527,45 +1527,61 @@ fn len(v: &Value, font: f32, pct_base: Option<f32>, env: &Env) -> Option<f32> {
     }
 }
 
-/// Apply one background longhand.
+/// Apply one background longhand (a comma-separated list of layers). A list with an item the engine
+/// cannot parse is ignored as a whole, like an invalid declaration.
 fn apply_background(s: &mut ComputedStyle, name: &str, values: &[Value], fs: f32, env: &Env) {
+    use alnilam_css::LenPct;
     let px_of = |v: &Value| len(v, fs, None, env);
-    if name == "background-image" && s.bg.is_none() && !values.first().is_some_and(alnilam_css::is_supported_image) {
-        return; // `none` (or an unpaintable image) on an element without a background layer
+    let layers = alnilam_css::split_layers(values);
+    fn all<T>(layers: &[&[Value]], f: impl Fn(&[Value]) -> Option<T>) -> Option<Vec<T>> {
+        layers.iter().map(|l| f(l)).collect()
     }
+    if name == "background-image" {
+        let is_none = |l: &[Value]| matches!(l, [Value::Keyword(k)] if k.eq_ignore_ascii_case("none"));
+        if !layers.iter().all(|l| is_none(l) || l.first().is_some_and(alnilam_css::is_supported_image)) {
+            return; // an image the painter cannot draw: keep the cascaded value
+        }
+        let images: Vec<_> = layers.iter().map(|l| l.first().and_then(|v| alnilam_css::parse_bg_image(v, &px_of))).collect();
+        if s.bg.is_none() && images.iter().all(Option::is_none) {
+            return; // `none` on an element without a background layer
+        }
+        Arc::make_mut(s.bg.get_or_insert_with(|| Arc::new(Background::default()))).images = images;
+        return;
+    }
+    let pos_x = |l: &[Value]| alnilam_css::parse_bg_position(&l[..l.len().min(1)], &px_of).map(|p| p.0);
+    let pos_y = |l: &[Value]| -> Option<LenPct> {
+        match l.first() {
+            Some(Value::Keyword(k)) if k == "left" || k == "right" => None,
+            Some(v @ Value::Keyword(_)) => alnilam_css::parse_bg_position(std::slice::from_ref(v), &px_of).map(|p| p.1),
+            Some(v) => alnilam_css::parse_bg_position(&[Value::Keyword("center".into()), v.clone()], &px_of).map(|p| p.1),
+            None => None,
+        }
+    };
     let b = Arc::make_mut(s.bg.get_or_insert_with(|| Arc::new(Background::default())));
     match name {
-        "background-image" => b.image = values.first().and_then(|v| alnilam_css::parse_bg_image(v, &px_of)),
         "background-repeat" => {
-            if let Some((x, y)) = alnilam_css::parse_bg_repeat(values) {
-                b.repeat_x = x;
-                b.repeat_y = y;
+            if let Some(r) = all(&layers, alnilam_css::parse_bg_repeat) {
+                b.repeat = r;
             }
         }
         "background-position" => {
-            if let Some((x, y)) = alnilam_css::parse_bg_position(values, &px_of) {
-                b.pos_x = x;
-                b.pos_y = y;
+            if let Some(p) = all(&layers, |l| alnilam_css::parse_bg_position(l, &px_of)) {
+                b.pos_x = p.iter().map(|p| p.0).collect();
+                b.pos_y = p.iter().map(|p| p.1).collect();
             }
         }
         "background-position-x" => {
-            if let Some((x, _)) = alnilam_css::parse_bg_position(&values[..1], &px_of) {
+            if let Some(x) = all(&layers, pos_x) {
                 b.pos_x = x;
             }
         }
         "background-position-y" => {
-            let y = match values.first() {
-                Some(Value::Keyword(k)) if k == "left" || k == "right" => None,
-                Some(v @ Value::Keyword(_)) => alnilam_css::parse_bg_position(std::slice::from_ref(v), &px_of).map(|p| p.1),
-                Some(v) => alnilam_css::parse_bg_position(&[Value::Keyword("center".into()), v.clone()], &px_of).map(|p| p.1),
-                None => None,
-            };
-            if let Some(y) = y {
+            if let Some(y) = all(&layers, pos_y) {
                 b.pos_y = y;
             }
         }
         _ => {
-            if let Some(sz) = alnilam_css::parse_bg_size(values, &px_of) {
+            if let Some(sz) = all(&layers, |l| alnilam_css::parse_bg_size(l, &px_of)) {
                 b.size = sz;
             }
         }
@@ -2231,6 +2247,33 @@ mod tests {
         let s = m.get(d.find("p").unwrap()).unwrap();
         assert_eq!(s.color, Color::rgb(255, 0, 0));
         assert!(s.margin[1].is_nan());
+    }
+
+    #[test]
+    fn background_layer_lists_cascade() {
+        use alnilam_css::{BgImage, BgSize, LenPct};
+        let (d, m) = styled(
+            "<style>p{background:url(a.png) no-repeat right top, linear-gradient(red, blue) 0 0 / 10px 20px, #abc}\
+             p{background-position-x:5px, 50%} i{background-image:url(a.png), image-set(url(b.png) 1x)}</style><p>x<i>y</i>",
+        );
+        let s = m.get(d.find("p").unwrap()).unwrap();
+        assert_eq!(s.background, Color::rgb(0xaa, 0xbb, 0xcc));
+        let bg = s.bg.as_ref().unwrap();
+        let layers = bg.layers();
+        assert_eq!(layers.len(), 2);
+        assert!(matches!(layers[0].image, Some(BgImage::Url(_))) && !layers[0].repeat_x);
+        assert!(matches!(layers[1].image, Some(BgImage::Linear(_))));
+        assert_eq!(layers[1].size, BgSize::Explicit(Some(LenPct::px(10.0)), Some(LenPct::px(20.0))));
+        assert_eq!(
+            (layers[0].pos_x, layers[1].pos_x),
+            (LenPct::px(5.0), LenPct::pct(50.0)),
+            "position-x list overrides per layer"
+        );
+        assert_eq!(layers[0].pos_y, LenPct::pct(0.0));
+        assert!(
+            !m.get(d.find("i").unwrap()).unwrap().has_bg_image(),
+            "a list with an unsupported image is ignored"
+        );
     }
 
     #[test]

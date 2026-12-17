@@ -28,8 +28,21 @@ may contain breaking changes.
   inline `style` attributes are queued by the preload scanner and the streaming parser, others
   go through the shared fetch cache and are decoded in parallel. Painted with a tiled sampler
   (bilinear, wrapping on repeated axes) under the border box, positioned on the padding box.
-  One layer per element (later comma-separated layers are ignored). Example:
-  `examples/backgrounds.html` (`screenshots/v0.6.0/backgrounds.png`).
+  Example: `examples/backgrounds.html` (`screenshots/v0.6.0/backgrounds.png`).
+- **Multiple background layers**: `background-image`, `-repeat`, `-position` (and `-position-x/-y`)
+  and `-size` take comma-separated lists, as does the `background` shorthand (the color goes in the
+  final layer). Layers are painted back to front, the first listed on top, over
+  `background-color`; shorter lists repeat to the number of images. A list naming an image the
+  engine cannot paint is ignored as a whole, keeping the cascaded value as a fallback.
+- **`radial-gradient()` / `repeating-radial-gradient()`**: `circle` / `ellipse`, the size keywords
+  `closest-side`, `farthest-side`, `closest-corner`, `farthest-corner` (default), explicit radii
+  (a length for a circle, two length-percentages for an ellipse), `at <position>`, and the legacy
+  `-webkit-radial-gradient(<position>, <shape> <size>, …)` syntax (`cover` / `contain`).
+- **`conic-gradient()` / `repeating-conic-gradient()`** with `from <angle>`, `at <position>` and
+  angle or percentage stops.
+- **Root background propagation of images**: the background layers of the root element (or of
+  `<body>` when the root has no background) now paint the whole canvas, positioned against the
+  root element's box, as the color already did; that element no longer paints them again.
 - `examples/transforms.html` gained nested rotate-in-rotate and skew-in-rotate cases.
 
 - **Ancestor transforms compose into a rotated/skewed descendant**: a matrix-transformed box

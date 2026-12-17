@@ -1,7 +1,10 @@
 <!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Oriuom backgrounds</title>
 <style>
-body { margin: 0; padding: 24px; font: 15px sans-serif; background: #f4f6fa; color: #1b2330; }
+/* the body background (color + image layers) propagates to the whole canvas */
+body { margin: 0; padding: 24px; font: 15px sans-serif; color: #1b2330;
+       background: radial-gradient(circle at 100% 0, #c9d8f6 0, rgba(201,216,246,0) 360px) no-repeat,
+                   repeating-linear-gradient(0deg, rgba(27,35,48,.05) 0 1px, transparent 1px 24px), #f4f6fa; }
 h1 { font-size: 24px; margin: 0 0 18px; }
 .grid { display: grid; grid-template-columns: repeat(4, 200px); gap: 28px 24px; }
 .box { height: 130px; border: 3px solid #1b2330; background-color: #fff; }
@@ -21,12 +24,23 @@ h1 { font-size: 24px; margin: 0 0 18px; }
 .lg4 { background: repeating-linear-gradient(-45deg, #1b2330 0 10px, #ffd75e 10px 20px); }
 .lg5 { background: linear-gradient(to bottom right, #1f9bb0, #13305f); }
 .lg6 { background: -webkit-linear-gradient(top, #fff, #c9d6ee 60%, #5a6f96); }
+.ml1 { background: url(img/star.png) no-repeat 14px 14px / 56px, url(img/star.png) no-repeat right 14px bottom 14px / 56px, linear-gradient(#ffd75e, #e5a823); }
+.ml2 { background-image: linear-gradient(90deg, rgba(255,255,255,.35) 50%, transparent 50%), linear-gradient(rgba(255,255,255,.35) 50%, transparent 50%);
+       background-size: 20px 20px; background-color: #2f6fde; }
+.ml3 { background: linear-gradient(to right, rgba(19,48,95,.85), transparent), url(img/sunset.jpg) center / cover no-repeat; }
+.rg1 { background: radial-gradient(#ffd75e, #e0533d 60%, #13305f); }
+.rg2 { background: radial-gradient(circle at 30% 30%, #fff 0, #9be7c4 30%, #1f9bb0 70%, #13305f); }
+.rg3 { background: radial-gradient(closest-side at 70% 60%, #e0533d, #ffd75e 60%, #fff); }
+.rg4 { background: repeating-radial-gradient(circle at 0 100%, #1b2330 0 8px, #9be7c4 8px 16px); }
+.rg5 { background: -webkit-radial-gradient(50% 0, ellipse cover, #8a4fd8, #fff 80%); }
+.cg1 { background: conic-gradient(from 45deg, #e0533d, #e5a823, #31a36b, #2f6fde, #8a4fd8, #e0533d); }
+.cg2 { background: repeating-conic-gradient(#1b2330 0 25%, #fff 0 50%) 0 0 / 32px 32px; }
 .inline { background: linear-gradient(90deg, #ffd75e, #e5a823); padding: 2px 6px; }
 .banner { margin-top: 28px; padding: 18px 24px; color: #fff; font-size: 20px; font-weight: bold; border-radius: 0;
           background: #13305f url(img/sunset.jpg) center 35% / cover no-repeat; text-shadow: 0 1px 2px #000; }
 </style></head>
 <body>
-<h1>CSS backgrounds: images, repeat, position, size, gradients</h1>
+<h1>CSS backgrounds: images, layers, repeat, position, size, gradients</h1>
 <div class="grid">
   <div><div class="box tile"></div><div class="label">url() repeat (default)</div></div>
   <div><div class="box norep"></div><div class="label">no-repeat center</div></div>
@@ -43,7 +57,17 @@ h1 { font-size: 24px; margin: 0 0 18px; }
   <div><div class="box lg4"></div><div class="label">repeating-linear-gradient</div></div>
   <div><div class="box lg5"></div><div class="label">to bottom right</div></div>
   <div><div class="box lg6"></div><div class="label">-webkit- legacy syntax</div></div>
-  <div><p>Inline <span class="inline">gradient</span> span.</p></div>
+  <div><div class="box ml1"></div><div class="label">3 layers: 2 stars over a gradient</div></div>
+  <div><div class="box ml2"></div><div class="label">2 gradient layers + color (checks)</div></div>
+  <div><div class="box ml3"></div><div class="label">gradient layer over JPEG</div></div>
+  <div><div class="box rg1"></div><div class="label">radial-gradient (ellipse)</div></div>
+  <div><div class="box rg2"></div><div class="label">circle at 30% 30%</div></div>
+  <div><div class="box rg3"></div><div class="label">closest-side at 70% 60%</div></div>
+  <div><div class="box rg4"></div><div class="label">repeating-radial-gradient</div></div>
+  <div><div class="box rg5"></div><div class="label">-webkit-radial-gradient</div></div>
+  <div><div class="box cg1"></div><div class="label">conic-gradient from 45deg</div></div>
+  <div><div class="box cg2"></div><div class="label">repeating-conic / 32px tiles</div></div>
+  <div><p>Inline <span class="inline">gradient</span> span.</p><p class="label">Page: body background layers<br>propagated to the canvas</p></div>
 </div>
 <div class="banner">Banner: background shorthand with position / cover</div>
 </body></html>

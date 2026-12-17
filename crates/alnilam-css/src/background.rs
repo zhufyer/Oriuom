@@ -1,8 +1,9 @@
-//! CSS backgrounds: `background-image` (`url()` and `linear-gradient()`), `background-repeat`,
+//! CSS backgrounds: `background-image` (`url()`, `linear-gradient()`, `radial-gradient()`,
+//! `conic-gradient()` and their repeating / legacy prefixed forms), `background-repeat`,
 //! `background-position`, `background-size`, and the image part of the `background` shorthand.
-//! One layer is supported; later comma-separated layers are ignored.
+//! Every property takes a comma-separated list of layers (the first one is painted on top).
 
-use crate::{parse_values, split_top_level, Color, Unit, Value};
+use crate::{parse_value, parse_values, split_top_level, Color, Unit, Value};
 
 /// A length-percentage: `pct`% of a reference length plus `px`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -40,11 +41,54 @@ pub struct LinearGradient {
     pub repeating: bool,
 }
 
+/// Shape of a radial gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RadialShape {
+    Circle,
+    Ellipse,
+}
+
+/// Size of a radial gradient's ending shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RadialSize {
+    ClosestSide,
+    FarthestSide,
+    ClosestCorner,
+    FarthestCorner,
+    /// Horizontal and vertical radius (equal for a circle).
+    Explicit(LenPct, LenPct),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadialGradient {
+    pub shape: RadialShape,
+    pub size: RadialSize,
+    /// Centre: a point inside the gradient box (`pct`% of its size plus `px`).
+    pub pos_x: LenPct,
+    pub pos_y: LenPct,
+    /// Color stops with optional positions along the gradient ray (percentages of the horizontal radius).
+    pub stops: Vec<(Color, Option<LenPct>)>,
+    pub repeating: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConicGradient {
+    /// Start angle in radians (0 = up, clockwise).
+    pub from: f32,
+    pub pos_x: LenPct,
+    pub pos_y: LenPct,
+    /// Color stops with optional positions as percentages of a full turn.
+    pub stops: Vec<(Color, Option<LenPct>)>,
+    pub repeating: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BgImage {
     /// URL as written (the loader resolves it against the stylesheet or document).
     Url(String),
     Linear(LinearGradient),
+    Radial(RadialGradient),
+    Conic(ConicGradient),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,9 +100,9 @@ pub enum BgSize {
     Explicit(Option<LenPct>, Option<LenPct>),
 }
 
-/// The computed background layer of an element (besides `background-color`).
+/// One background layer of an element (besides `background-color`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Background {
+pub struct BgLayer {
     pub image: Option<BgImage>,
     pub repeat_x: bool,
     pub repeat_y: bool,
@@ -68,9 +112,9 @@ pub struct Background {
     pub size: BgSize,
 }
 
-impl Default for Background {
+impl Default for BgLayer {
     fn default() -> Self {
-        Background {
+        BgLayer {
             image: None,
             repeat_x: true,
             repeat_y: true,
@@ -79,6 +123,91 @@ impl Default for Background {
             size: BgSize::Auto,
         }
     }
+}
+
+/// The computed background layers of an element: one list per longhand, as cascaded. The number of
+/// layers is the length of the `background-image` list; shorter lists repeat (CSS Backgrounds 3 §2.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Background {
+    pub images: Vec<Option<BgImage>>,
+    pub repeat: Vec<(bool, bool)>,
+    pub pos_x: Vec<LenPct>,
+    pub pos_y: Vec<LenPct>,
+    pub size: Vec<BgSize>,
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Background {
+            images: Vec::new(),
+            repeat: vec![(true, true)],
+            pos_x: vec![LenPct::default()],
+            pos_y: vec![LenPct::default()],
+            size: vec![BgSize::Auto],
+        }
+    }
+}
+
+impl Background {
+    /// A single layer.
+    pub fn single(l: BgLayer) -> Self {
+        Background {
+            images: vec![l.image],
+            repeat: vec![(l.repeat_x, l.repeat_y)],
+            pos_x: vec![l.pos_x],
+            pos_y: vec![l.pos_y],
+            size: vec![l.size],
+        }
+    }
+    /// Layer `i` (0 = top), with the shorter longhand lists repeated.
+    pub fn layer(&self, i: usize) -> BgLayer {
+        fn at<T: Copy>(v: &[T], i: usize, d: T) -> T {
+            if v.is_empty() {
+                d
+            } else {
+                v[i % v.len()]
+            }
+        }
+        let (repeat_x, repeat_y) = at(&self.repeat, i, (true, true));
+        BgLayer {
+            image: self.images.get(i).cloned().flatten(),
+            repeat_x,
+            repeat_y,
+            pos_x: at(&self.pos_x, i, LenPct::default()),
+            pos_y: at(&self.pos_y, i, LenPct::default()),
+            size: at(&self.size, i, BgSize::Auto),
+        }
+    }
+    /// All layers with an image, top first.
+    pub fn layers(&self) -> Vec<BgLayer> {
+        (0..self.images.len()).map(|i| self.layer(i)).filter(|l| l.image.is_some()).collect()
+    }
+    /// Does any layer have an image?
+    pub fn has_image(&self) -> bool {
+        self.images.iter().any(Option::is_some)
+    }
+}
+
+/// The layer separator token that comma-separated background lists carry between layers.
+pub fn layer_separator() -> Value {
+    Value::Keyword(",".into())
+}
+
+/// Parse a comma-separated list value, keeping a [`layer_separator`] token between layers.
+pub fn parse_layered_values(v: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (i, part) in split_top_level(v, b',').into_iter().enumerate() {
+        if i > 0 {
+            out.push(layer_separator());
+        }
+        out.extend(parse_values(part));
+    }
+    out
+}
+
+/// Split a layered value into its layers.
+pub fn split_layers(values: &[Value]) -> Vec<&[Value]> {
+    values.split(|v| matches!(v, Value::Keyword(k) if k == ",")).collect()
 }
 
 /// The URL inside `url(…)` (quotes removed), if `func` is one.
@@ -99,21 +228,36 @@ pub fn is_supported_image(v: &Value) -> bool {
     matches!(v, Value::Func(f) if css_url(f).is_some() || gradient_kind(f).is_some())
 }
 
-/// `(webkit legacy syntax, repeating, inner text)` of a linear gradient function.
-fn gradient_kind(f: &str) -> Option<(bool, bool, &str)> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GradKind {
+    Linear,
+    Radial,
+    Conic,
+}
+
+/// `(kind, webkit legacy syntax, repeating, inner text)` of a gradient function.
+fn gradient_kind(f: &str) -> Option<(GradKind, bool, bool, &str)> {
     let open = f.find('(')?;
     if !f.ends_with(')') {
         return None;
     }
     let name = f[..open].trim().to_ascii_lowercase();
     let inner = &f[open + 1..f.len() - 1];
-    match name.as_str() {
-        "linear-gradient" => Some((false, false, inner)),
-        "repeating-linear-gradient" => Some((false, true, inner)),
-        "-webkit-linear-gradient" | "-moz-linear-gradient" | "-o-linear-gradient" => Some((true, false, inner)),
-        "-webkit-repeating-linear-gradient" => Some((true, true, inner)),
-        _ => None,
-    }
+    let (legacy, rest) = match ["-webkit-", "-moz-", "-o-"].iter().find(|p| name.starts_with(**p)) {
+        Some(p) => (true, &name[p.len()..]),
+        None => (false, name.as_str()),
+    };
+    let (repeating, rest) = match rest.strip_prefix("repeating-") {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let kind = match rest {
+        "linear-gradient" => GradKind::Linear,
+        "radial-gradient" => GradKind::Radial,
+        "conic-gradient" if !legacy => GradKind::Conic,
+        _ => return None,
+    };
+    Some((kind, legacy, repeating, inner))
 }
 
 fn parse_angle(a: &str) -> Option<f32> {
@@ -153,14 +297,22 @@ fn keyword_dir(words: &[&str]) -> Option<GradientDir> {
     })
 }
 
-/// Parse a `background-image` value (`url()`, `linear-gradient()` and prefixed/repeating forms).
+/// Parse one `background-image` layer (`url()`, a gradient function or its prefixed/repeating forms).
 pub fn parse_bg_image(v: &Value, px_of: &dyn Fn(&Value) -> Option<f32>) -> Option<BgImage> {
     let Value::Func(f) = v else { return None };
     if let Some(u) = css_url(f) {
         return (!u.is_empty()).then(|| BgImage::Url(u.to_owned()));
     }
-    let (legacy, repeating, inner) = gradient_kind(f)?;
+    let (kind, legacy, repeating, inner) = gradient_kind(f)?;
     let parts = split_top_level(inner, b',');
+    match kind {
+        GradKind::Linear => parse_linear(&parts, legacy, repeating, px_of),
+        GradKind::Radial => parse_radial(&parts, legacy, repeating, px_of),
+        GradKind::Conic => parse_conic(&parts, repeating, px_of),
+    }
+}
+
+fn parse_linear(parts: &[&str], legacy: bool, repeating: bool, px_of: &dyn Fn(&Value) -> Option<f32>) -> Option<BgImage> {
     let mut dir = GradientDir::Angle(std::f32::consts::PI);
     let mut first = 0;
     if let Some(p0) = parts.first() {
@@ -189,18 +341,187 @@ pub fn parse_bg_image(v: &Value, px_of: &dyn Fn(&Value) -> Option<f32>) -> Optio
             first = 1;
         }
     }
+    let stops = parse_stops(&parts[first..], px_of, false)?;
+    Some(BgImage::Linear(LinearGradient { dir, stops, repeating }))
+}
+
+/// Does this gradient argument contain a color (i.e. is it a color stop)?
+fn is_stop(part: &str) -> bool {
+    parse_values(part).iter().any(|v| matches!(v, Value::Color(_)))
+}
+
+fn extent_keyword(w: &str) -> Option<RadialSize> {
+    Some(match w {
+        "closest-side" | "contain" => RadialSize::ClosestSide,
+        "farthest-side" => RadialSize::FarthestSide,
+        "closest-corner" => RadialSize::ClosestCorner,
+        "farthest-corner" | "cover" => RadialSize::FarthestCorner,
+        _ => return None,
+    })
+}
+
+/// `[<shape> || <size>]` of a radial gradient (also the legacy second argument).
+fn parse_radial_shape(vals: &[Value], px_of: &dyn Fn(&Value) -> Option<f32>) -> Option<(Option<RadialShape>, Option<RadialSize>)> {
+    let (mut shape, mut size) = (None, None);
+    let mut lens = Vec::new();
+    for v in vals {
+        match v {
+            Value::Keyword(k) => {
+                let k = k.to_ascii_lowercase();
+                match k.as_str() {
+                    "circle" => shape = Some(RadialShape::Circle),
+                    "ellipse" => shape = Some(RadialShape::Ellipse),
+                    _ => size = Some(extent_keyword(&k)?),
+                }
+            }
+            Value::Length(n, Unit::Percent) => lens.push(LenPct::pct(*n)),
+            other => lens.push(LenPct::px(px_of(other)?.max(0.0))),
+        }
+    }
+    match lens.as_slice() {
+        [] => {}
+        [r] => {
+            if r.pct != 0.0 || shape == Some(RadialShape::Ellipse) {
+                return None; // a circle radius is a length
+            }
+            shape.get_or_insert(RadialShape::Circle);
+            size = Some(RadialSize::Explicit(*r, *r));
+        }
+        [rx, ry] => {
+            if shape == Some(RadialShape::Circle) {
+                return None;
+            }
+            shape.get_or_insert(RadialShape::Ellipse);
+            size = Some(RadialSize::Explicit(*rx, *ry));
+        }
+        _ => return None,
+    }
+    Some((shape, size))
+}
+
+/// A gradient centre: `<position>` values as a point in the gradient box.
+fn parse_center(vals: &[Value], px_of: &dyn Fn(&Value) -> Option<f32>) -> Option<(LenPct, LenPct)> {
+    parse_bg_position(vals, px_of)
+}
+
+fn parse_radial(parts: &[&str], legacy: bool, repeating: bool, px_of: &dyn Fn(&Value) -> Option<f32>) -> Option<BgImage> {
+    let center = LenPct::pct(50.0);
+    let (mut shape, mut size, mut pos) = (None, None, (center, center));
+    let mut first = 0;
+    if legacy {
+        // -webkit-radial-gradient([<position>,] [<shape> || <size>,] <stops>)
+        if let Some(p0) = parts.first().filter(|p| !is_stop(p)) {
+            let vals = parse_values(p0);
+            if let Some(p) = parse_center(&vals, px_of) {
+                pos = p;
+                first = 1;
+            }
+        }
+        if let Some(p1) = parts.get(first).filter(|p| !is_stop(p)) {
+            let (sh, sz) = parse_radial_shape(&parse_values(p1), px_of)?;
+            shape = sh;
+            size = sz;
+            first += 1;
+        }
+    } else if let Some(p0) = parts.first().filter(|p| !is_stop(p)) {
+        let vals = parse_values(p0);
+        let at = vals.iter().position(|v| matches!(v, Value::Keyword(k) if k.eq_ignore_ascii_case("at")));
+        let (sv, pv) = match at {
+            Some(i) => (&vals[..i], Some(&vals[i + 1..])),
+            None => (&vals[..], None),
+        };
+        let (sh, sz) = parse_radial_shape(sv, px_of)?;
+        shape = sh;
+        size = sz;
+        if let Some(pv) = pv {
+            pos = parse_center(pv, px_of)?;
+        }
+        first = 1;
+    }
+    let stops = parse_stops(&parts[first..], px_of, false)?;
+    let shape = shape.unwrap_or(match size {
+        Some(RadialSize::Explicit(a, b)) if a == b && a.pct == 0.0 && !legacy => RadialShape::Circle,
+        _ => RadialShape::Ellipse,
+    });
+    Some(BgImage::Radial(RadialGradient {
+        shape,
+        size: size.unwrap_or(RadialSize::FarthestCorner),
+        pos_x: pos.0,
+        pos_y: pos.1,
+        stops,
+        repeating,
+    }))
+}
+
+/// Top-level whitespace-separated tokens (functions stay whole).
+fn raw_tokens(s: &str) -> Vec<&str> {
+    split_top_level(s.trim(), b' ').into_iter().map(str::trim).filter(|t| !t.is_empty()).collect()
+}
+
+fn parse_conic(parts: &[&str], repeating: bool, px_of: &dyn Fn(&Value) -> Option<f32>) -> Option<BgImage> {
+    let center = LenPct::pct(50.0);
+    let (mut from, mut pos, mut first) = (0.0, (center, center), 0);
+    if let Some(p0) = parts.first().filter(|p| !is_stop(p)) {
+        let toks = raw_tokens(p0);
+        let mut i = 0;
+        while i < toks.len() {
+            if toks[i].eq_ignore_ascii_case("from") {
+                let a = toks.get(i + 1)?;
+                from = if *a == "0" { 0.0 } else { parse_angle(a)? };
+                i += 2;
+            } else if toks[i].eq_ignore_ascii_case("at") {
+                let end = toks[i + 1..]
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("from"))
+                    .map_or(toks.len(), |e| i + 1 + e);
+                pos = parse_center(&parse_values(&toks[i + 1..end].join(" ")), px_of)?;
+                i = end;
+            } else {
+                return None;
+            }
+        }
+        first = 1;
+    }
+    let stops = parse_stops(&parts[first..], px_of, true)?;
+    Some(BgImage::Conic(ConicGradient {
+        from,
+        pos_x: pos.0,
+        pos_y: pos.1,
+        stops,
+        repeating,
+    }))
+}
+
+/// Color stops (each with up to two positions). `angles`: positions are angles or percentages
+/// (stored as percentages of a turn) instead of lengths.
+fn parse_stops(parts: &[&str], px_of: &dyn Fn(&Value) -> Option<f32>, angles: bool) -> Option<Vec<(Color, Option<LenPct>)>> {
     let mut stops = Vec::new();
-    for part in &parts[first..] {
-        let vals = parse_values(part);
+    for part in parts {
         let mut color = None;
         let mut positions = Vec::new();
-        for v in &vals {
-            match v {
-                Value::Color(c) => color = Some(*c),
-                Value::Length(n, Unit::Percent) => positions.push(LenPct::pct(*n)),
-                other => {
-                    if let Some(px) = px_of(other) {
-                        positions.push(LenPct::px(px));
+        if angles {
+            // angle units are not kept by `parse_values`: read the raw tokens
+            for t in raw_tokens(part) {
+                if let Some(a) = parse_angle(t) {
+                    positions.push(LenPct::pct(a / std::f32::consts::TAU * 100.0));
+                    continue;
+                }
+                match parse_value(t) {
+                    Some(Value::Color(c)) => color = Some(c),
+                    Some(Value::Length(n, Unit::Percent)) => positions.push(LenPct::pct(n)),
+                    Some(Value::Number(0.0)) => positions.push(LenPct::pct(0.0)),
+                    _ => {}
+                }
+            }
+        } else {
+            for v in &parse_values(part) {
+                match v {
+                    Value::Color(c) => color = Some(*c),
+                    Value::Length(n, Unit::Percent) => positions.push(LenPct::pct(*n)),
+                    other => {
+                        if let Some(px) = px_of(other) {
+                            positions.push(LenPct::px(px));
+                        }
                     }
                 }
             }
@@ -221,7 +542,7 @@ pub fn parse_bg_image(v: &Value, px_of: &dyn Fn(&Value) -> Option<f32>) -> Optio
         }
         _ => {}
     }
-    Some(BgImage::Linear(LinearGradient { dir, stops, repeating }))
+    Some(stops)
 }
 
 /// `background-repeat`: `(repeat_x, repeat_y)`.
@@ -358,55 +679,59 @@ pub fn parse_bg_size(values: &[Value], px_of: &dyn Fn(&Value) -> Option<f32>) ->
     Some(if w.is_none() && h.is_none() { BgSize::Auto } else { BgSize::Explicit(w, h) })
 }
 
-/// Expand the image part of the `background` shorthand into longhands (`name`, values).
+/// Expand the image part of the `background` shorthand into longhands (`name`, values), one entry
+/// per comma-separated layer (separated by [`layer_separator`]).
 /// Returns `None` when the shorthand names an image function the engine cannot paint
-/// (e.g. `radial-gradient()`), in which case the longhands are left alone.
+/// (e.g. `image-set()`), in which case the longhands are left alone.
 pub fn expand_background_shorthand(value: &[Value]) -> Option<Vec<(&'static str, Vec<Value>)>> {
-    // only the first layer: stop at a second image
-    let mut layer: &[Value] = value;
-    let mut images = value.iter().enumerate().filter(|(_, v)| matches!(v, Value::Func(_)));
-    let first_img = images.next();
-    if let Some((_, img)) = first_img {
-        if !is_supported_image(img) {
-            return None;
-        }
+    if value.iter().any(|v| matches!(v, Value::Func(_)) && !is_supported_image(v)) {
+        return None;
     }
-    if let Some((j, _)) = images.next() {
-        layer = &value[..j];
-    }
-    let mut image = vec![Value::Keyword("none".into())];
-    let mut repeat = Vec::new();
-    let mut position = Vec::new();
-    let mut size = Vec::new();
-    let mut after_slash = false;
-    for v in layer {
-        match v {
-            Value::Func(_) if is_supported_image(v) => image = vec![v.clone()],
-            Value::Keyword(k) if k == "/" => after_slash = true,
-            Value::Keyword(k) if matches!(k.as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round") => {
-                after_slash = false;
-                repeat.push(v.clone());
+    let (mut images, mut repeats, mut positions, mut sizes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, layer) in split_layers(value).into_iter().enumerate() {
+        if i > 0 {
+            for l in [&mut images, &mut repeats, &mut positions, &mut sizes] {
+                l.push(layer_separator());
             }
-            Value::Keyword(k) if after_slash && matches!(k.as_str(), "auto" | "cover" | "contain") => size.push(v.clone()),
-            _ if after_slash && matches!(v, Value::Length(..) | Value::Calc(_) | Value::Number(_)) => size.push(v.clone()),
-            _ if is_position_token(v) => position.push(v.clone()),
-            _ => after_slash = false,
         }
-    }
-    if repeat.is_empty() {
-        repeat.push(Value::Keyword("repeat".into()));
-    }
-    if position.is_empty() {
-        position = vec![Value::Length(0.0, Unit::Percent), Value::Length(0.0, Unit::Percent)];
-    }
-    if size.is_empty() {
-        size.push(Value::Keyword("auto".into()));
+        let mut image = None;
+        let mut repeat = Vec::new();
+        let mut position = Vec::new();
+        let mut size = Vec::new();
+        let mut after_slash = false;
+        for v in layer {
+            match v {
+                Value::Func(_) if image.is_none() => image = Some(v.clone()),
+                Value::Keyword(k) if k == "/" => after_slash = true,
+                Value::Keyword(k) if matches!(k.as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round") => {
+                    after_slash = false;
+                    repeat.push(v.clone());
+                }
+                Value::Keyword(k) if after_slash && matches!(k.as_str(), "auto" | "cover" | "contain") => size.push(v.clone()),
+                _ if after_slash && matches!(v, Value::Length(..) | Value::Calc(_) | Value::Number(_)) => size.push(v.clone()),
+                _ if is_position_token(v) => position.push(v.clone()),
+                _ => after_slash = false,
+            }
+        }
+        images.push(image.unwrap_or_else(|| Value::Keyword("none".into())));
+        if repeat.is_empty() {
+            repeat.push(Value::Keyword("repeat".into()));
+        }
+        if position.is_empty() {
+            position = vec![Value::Length(0.0, Unit::Percent), Value::Length(0.0, Unit::Percent)];
+        }
+        if size.is_empty() {
+            size.push(Value::Keyword("auto".into()));
+        }
+        repeats.extend(repeat);
+        positions.extend(position);
+        sizes.extend(size);
     }
     Some(vec![
-        ("background-image", image),
-        ("background-repeat", repeat),
-        ("background-position", position),
-        ("background-size", size),
+        ("background-image", images),
+        ("background-repeat", repeats),
+        ("background-position", positions),
+        ("background-size", sizes),
     ])
 }
 
@@ -456,6 +781,79 @@ mod tests {
         assert_eq!(get("background-repeat"), vec![Value::Keyword("no-repeat".into())]);
         assert_eq!(get("background-size"), parse_values("20px auto"));
         assert_eq!(get("background-position"), parse_values("right 4px top"));
-        assert!(expand_background_shorthand(&parse_values("radial-gradient(red, blue)")).is_none());
+        assert!(expand_background_shorthand(&parse_values("image-set(url(a.png) 1x)")).is_none());
+    }
+
+    #[test]
+    fn background_layer_lists() {
+        let v = parse_layered_values("url(a.png) no-repeat, linear-gradient(red, rgba(0, 0, 255, .5)) 10px 20px / 50%, #eee");
+        let layers = split_layers(&v);
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[1][0], Value::Func("linear-gradient(red, rgba(0, 0, 255, .5))".into()));
+        let sh = expand_background_shorthand(&v).unwrap_or_default();
+        let get = |n: &str| sh.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap_or_default();
+        let images = get("background-image");
+        let img_layers = split_layers(&images);
+        assert_eq!(img_layers.len(), 3);
+        assert_eq!(img_layers[2], &[Value::Keyword("none".into())][..]);
+        assert_eq!(split_layers(&get("background-repeat"))[0], &parse_values("no-repeat")[..]);
+        assert_eq!(split_layers(&get("background-size"))[1], &parse_values("50%")[..]);
+        assert_eq!(split_layers(&get("background-position"))[1], &parse_values("10px 20px")[..]);
+        // shorter lists repeat to the number of images
+        let bg = Background {
+            images: vec![Some(BgImage::Url("a".into())), None, Some(BgImage::Url("c".into()))],
+            repeat: vec![(false, false), (true, false)],
+            ..Background::default()
+        };
+        assert_eq!(bg.layers().len(), 2, "`none` layers are skipped");
+        assert_eq!((bg.layer(2).repeat_x, bg.layer(2).repeat_y), (false, false));
+        assert_eq!((bg.layer(1).repeat_x, bg.layer(1).repeat_y), (true, false));
+        assert_eq!(bg.layer(2).size, BgSize::Auto);
+    }
+
+    #[test]
+    fn radial_and_conic_gradients() {
+        let parse = |s: &str| parse_bg_image(&Value::Func(s.into()), &px);
+        let Some(BgImage::Radial(g)) = parse("radial-gradient(red, blue)") else {
+            panic!("radial")
+        };
+        assert_eq!((g.shape, g.size), (RadialShape::Ellipse, RadialSize::FarthestCorner));
+        assert_eq!((g.pos_x, g.pos_y), (LenPct::pct(50.0), LenPct::pct(50.0)));
+        let Some(BgImage::Radial(g)) = parse("radial-gradient(circle closest-side at right 10px top, red 10px, blue 50%)") else {
+            panic!("circle")
+        };
+        assert_eq!((g.shape, g.size), (RadialShape::Circle, RadialSize::ClosestSide));
+        assert_eq!((g.pos_x, g.pos_y), (LenPct { px: -10.0, pct: 100.0 }, LenPct::pct(0.0)));
+        assert_eq!(g.stops[0].1, Some(LenPct::px(10.0)));
+        let Some(BgImage::Radial(g)) = parse("repeating-radial-gradient(20px at 0 0, red, blue 10px)") else {
+            panic!("length")
+        };
+        assert!(g.repeating);
+        assert_eq!(
+            (g.shape, g.size),
+            (RadialShape::Circle, RadialSize::Explicit(LenPct::px(20.0), LenPct::px(20.0)))
+        );
+        let Some(BgImage::Radial(g)) = parse("radial-gradient(40% 2em, red, blue)") else {
+            panic!("ellipse")
+        };
+        assert_eq!(
+            (g.shape, g.size),
+            (RadialShape::Ellipse, RadialSize::Explicit(LenPct::pct(40.0), LenPct::px(32.0)))
+        );
+        assert!(parse("radial-gradient(circle 10%, red, blue)").is_none(), "a circle radius is not a percentage");
+        let Some(BgImage::Radial(g)) = parse("-webkit-radial-gradient(30% 40%, circle cover, #fff, #000)") else {
+            panic!("legacy")
+        };
+        assert_eq!(
+            (g.shape, g.size, g.pos_x, g.pos_y),
+            (RadialShape::Circle, RadialSize::FarthestCorner, LenPct::pct(30.0), LenPct::pct(40.0))
+        );
+        let Some(BgImage::Conic(c)) = parse("conic-gradient(from 90deg at 25% 75%, red, blue 0.5turn, lime)") else {
+            panic!("conic")
+        };
+        assert!((c.from - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert_eq!((c.pos_x, c.pos_y), (LenPct::pct(25.0), LenPct::pct(75.0)));
+        assert_eq!(c.stops[1].1, Some(LenPct::pct(50.0)));
+        assert!(is_supported_image(&Value::Func("repeating-conic-gradient(red 0 25%, blue 0 50%)".into())));
     }
 }

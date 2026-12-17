@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use alnilam_css::{Background, BgImage, BgSize, Color, GradientDir};
+use alnilam_css::{BgImage, BgLayer, BgSize, Color, GradientDir, RadialShape, RadialSize};
 use alnilam_dom::NodeId;
 pub use alnilam_image::Image;
 pub use alnilam_layout::SharedStr;
@@ -20,16 +20,28 @@ const OBLIQUE_SKEW: f32 = 0.2126;
 /// Decoded images by `<img>` node.
 pub type ImageMap = HashMap<NodeId, Arc<Image>>;
 
-/// What the painter needs for an element's background layer.
+/// What the painter needs for one background layer of an element.
 #[derive(Debug, Clone)]
 pub struct BgPaint {
-    pub spec: Arc<Background>,
+    pub spec: BgLayer,
     /// Decoded `url()` image with its intrinsic (CSS px) size; `None` for gradients.
     pub image: Option<(Arc<Image>, f32, f32)>,
 }
 
-/// Background layers by element.
-pub type BgMap = HashMap<NodeId, BgPaint>;
+/// Background layers by element, top layer first.
+pub type BgMap = HashMap<NodeId, Vec<BgPaint>>;
+
+/// Geometry of a gradient display item, in tile-local coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientShape {
+    /// `dir` is the unit gradient vector, `len` the gradient line length; stop positions are
+    /// fractions of it (0 at the tile centre minus `len / 2`).
+    Linear { dir: [f32; 2], len: f32 },
+    /// Ellipse centred at `center` with radii `radii`; stop positions are fractions of the ray.
+    Radial { center: [f32; 2], radii: [f32; 2] },
+    /// Sweep around `center` starting at `from` radians (0 = up, clockwise); stops are fractions of a turn.
+    Conic { center: [f32; 2], from: f32 },
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayItem {
@@ -89,16 +101,13 @@ pub enum DisplayItem {
         repeat_y: bool,
         image: Arc<Image>,
     },
-    /// A linear gradient filling `tile` (repeated along the flagged axes), painted inside `area`.
-    /// `dir` is the unit gradient vector, `len` the gradient line length and `stops` positions
-    /// are fractions of it (0 at the start, relative to the tile centre minus `len / 2`).
+    /// A gradient filling `tile` (repeated along the flagged axes), painted inside `area`.
     Gradient {
         area: Rect,
         tile: Rect,
         repeat_x: bool,
         repeat_y: bool,
-        dir: [f32; 2],
-        len: f32,
+        shape: GradientShape,
         stops: Arc<[(Color, f32)]>,
         repeating: bool,
     },
@@ -261,21 +270,45 @@ fn tile_size(size: &BgSize, w: f32, h: f32, intrinsic: Option<(f32, f32)>) -> (f
     }
 }
 
-/// Display items for an element's background layer over the border box `bb`.
-fn push_background(dl: &mut Vec<DisplayItem>, bb: &Rect, border: &[f32; 4], bp: &BgPaint) {
-    let spec = &*bp.spec;
-    let Some(img) = &spec.image else { return };
-    if bb.w <= 0.0 || bb.h <= 0.0 {
-        return;
-    }
+/// Display items for an element's background layers (top first) over the border box `bb`,
+/// painted back to front.
+fn push_background(dl: &mut Vec<DisplayItem>, bb: &Rect, border: &[f32; 4], layers: &[BgPaint]) {
     // positioned against the padding box, painted over the border box (the initial
     // `background-origin` / `background-clip`)
-    let area = Rect {
+    let area = padding_box(bb, border);
+    for bp in layers.iter().rev() {
+        push_layer(dl, bb, &area, bp);
+    }
+}
+
+fn padding_box(bb: &Rect, border: &[f32; 4]) -> Rect {
+    Rect {
         x: bb.x + border[3],
         y: bb.y + border[0],
         w: (bb.w - border[1] - border[3]).max(0.0),
         h: (bb.h - border[0] - border[2]).max(0.0),
-    };
+    }
+}
+
+/// Display items for the root element's background layers propagated to the canvas
+/// (CSS Backgrounds 3 §2.11.2): painted over all of `canvas`, positioned against the root
+/// element's padding box (`root_bb` with `border`). Put them before the page's own items.
+pub fn canvas_background_items(canvas: &Rect, root_bb: &Rect, border: &[f32; 4], layers: &[BgPaint]) -> Vec<DisplayItem> {
+    let mut dl = Vec::new();
+    let area = padding_box(root_bb, border);
+    for bp in layers.iter().rev() {
+        push_layer(&mut dl, canvas, &area, bp);
+    }
+    dl
+}
+
+/// One background layer: tiles positioned in `area`, painted inside `paint`.
+fn push_layer(dl: &mut Vec<DisplayItem>, paint: &Rect, area: &Rect, bp: &BgPaint) {
+    let spec = &bp.spec;
+    let Some(img) = &spec.image else { return };
+    if paint.w <= 0.0 || paint.h <= 0.0 {
+        return;
+    }
     let intrinsic = bp.image.as_ref().map(|(_, w, h)| (*w, *h));
     if matches!(img, BgImage::Url(_)) && intrinsic.is_none() {
         return; // not loaded
@@ -290,9 +323,18 @@ fn push_background(dl: &mut Vec<DisplayItem>, bb: &Rect, border: &[f32; 4], bp: 
         w: tw,
         h: th,
     };
+    let gradient = |shape: GradientShape, stops: Vec<(Color, f32)>, repeating: bool| DisplayItem::Gradient {
+        area: *paint,
+        tile,
+        repeat_x: spec.repeat_x,
+        repeat_y: spec.repeat_y,
+        shape,
+        stops: stops.into(),
+        repeating,
+    };
     match (img, &bp.image) {
         (BgImage::Url(_), Some((image, _, _))) => dl.push(DisplayItem::Pattern {
-            area: *bb,
+            area: *paint,
             tile,
             repeat_x: spec.repeat_x,
             repeat_y: spec.repeat_y,
@@ -312,18 +354,64 @@ fn push_background(dl: &mut Vec<DisplayItem>, bb: &Rect, border: &[f32; 4], bp: 
             if len < 1e-3 {
                 return;
             }
-            dl.push(DisplayItem::Gradient {
-                area: *bb,
-                tile,
-                repeat_x: spec.repeat_x,
-                repeat_y: spec.repeat_y,
-                dir: [dx, dy],
-                len,
-                stops: resolve_stops(&g.stops, len).into(),
-                repeating: g.repeating,
-            });
+            dl.push(gradient(
+                GradientShape::Linear { dir: [dx, dy], len },
+                resolve_stops(&g.stops, len),
+                g.repeating,
+            ));
+        }
+        (BgImage::Radial(g), _) => {
+            let (cx, cy) = (g.pos_x.resolve(tw), g.pos_y.resolve(th));
+            let [rx, ry] = radial_radii(g.shape, &g.size, cx, cy, tw, th);
+            if !(rx.is_finite() && ry.is_finite()) {
+                return;
+            }
+            // a degenerate ending shape: CSS Images 3 §3.2.4 paints it as a vanishingly thin one
+            let (rx, ry) = (rx.max(1e-3), ry.max(1e-3));
+            dl.push(gradient(
+                GradientShape::Radial {
+                    center: [cx, cy],
+                    radii: [rx, ry],
+                },
+                resolve_stops(&g.stops, rx),
+                g.repeating,
+            ));
+        }
+        (BgImage::Conic(g), _) => {
+            let center = [g.pos_x.resolve(tw), g.pos_y.resolve(th)];
+            dl.push(gradient(
+                GradientShape::Conic { center, from: g.from },
+                resolve_stops(&g.stops, 1.0),
+                g.repeating,
+            ));
         }
         _ => {}
+    }
+}
+
+/// Radii of a radial gradient's ending shape centred at (`cx`, `cy`) in a `w × h` box (CSS Images 3 §3.2.2).
+fn radial_radii(shape: RadialShape, size: &RadialSize, cx: f32, cy: f32, w: f32, h: f32) -> [f32; 2] {
+    let (l, r, t, b) = (cx.abs(), (w - cx).abs(), cy.abs(), (h - cy).abs());
+    let circle = shape == RadialShape::Circle;
+    let corner = |far: bool| {
+        let (dx, dy) = if far { (l.max(r), t.max(b)) } else { (l.min(r), t.min(b)) };
+        if circle {
+            let d = (dx * dx + dy * dy).sqrt();
+            [d, d]
+        } else {
+            // the ellipse with the side ratio that passes through the corner
+            [dx * std::f32::consts::SQRT_2, dy * std::f32::consts::SQRT_2]
+        }
+    };
+    match size {
+        RadialSize::ClosestSide if circle => [l.min(r).min(t).min(b); 2],
+        RadialSize::FarthestSide if circle => [l.max(r).max(t).max(b); 2],
+        RadialSize::ClosestSide => [l.min(r), t.min(b)],
+        RadialSize::FarthestSide => [l.max(r), t.max(b)],
+        RadialSize::ClosestCorner => corner(false),
+        RadialSize::FarthestCorner => corner(true),
+        RadialSize::Explicit(a, _) if circle => [a.resolve(w); 2],
+        RadialSize::Explicit(a, b) => [a.resolve(w), b.resolve(h)],
     }
 }
 
@@ -414,8 +502,8 @@ pub fn build_display_list_full(frags: &[Fragment], images: &ImageMap, background
                         color: *background,
                     });
                 }
-                if let Some(bp) = backgrounds.get(node) {
-                    push_background(&mut dl, border_box, border, bp);
+                if let Some(layers) = backgrounds.get(node) {
+                    push_background(&mut dl, border_box, border, layers);
                 }
                 if border.iter().zip(border_colors).any(|(w, c)| *w > 0.0 && c.a > 0) {
                     dl.push(DisplayItem::Border {
@@ -945,21 +1033,39 @@ impl Band<'_> {
                 tile,
                 repeat_x,
                 repeat_y,
-                dir,
-                len,
+                shape,
                 stops,
                 repeating,
             } => {
-                let (cx, cy) = (tile.w / 2.0, tile.h / 2.0);
                 let (first, last) = (stops.first().map_or(0.0, |s| s.1), stops.last().map_or(1.0, |s| s.1));
                 let period = last - first;
-                self.pattern(*area, *tile, *repeat_x, *repeat_y, |lx, ly| {
-                    let mut t = ((lx - cx) * dir[0] + (ly - cy) * dir[1]) / len + 0.5;
+                let wrap = |t: f32| {
                     if *repeating && period > 1e-4 {
-                        t = first + (t - first).rem_euclid(period);
+                        first + (t - first).rem_euclid(period)
+                    } else {
+                        t
                     }
-                    gradient_color(stops, t)
-                });
+                };
+                match *shape {
+                    GradientShape::Linear { dir, len } => {
+                        let (cx, cy) = (tile.w / 2.0, tile.h / 2.0);
+                        self.pattern(*area, *tile, *repeat_x, *repeat_y, |lx, ly| {
+                            gradient_color(stops, wrap(((lx - cx) * dir[0] + (ly - cy) * dir[1]) / len + 0.5))
+                        });
+                    }
+                    GradientShape::Radial { center, radii } => {
+                        self.pattern(*area, *tile, *repeat_x, *repeat_y, |lx, ly| {
+                            let (dx, dy) = ((lx - center[0]) / radii[0], (ly - center[1]) / radii[1]);
+                            gradient_color(stops, wrap((dx * dx + dy * dy).sqrt()))
+                        });
+                    }
+                    GradientShape::Conic { center, from } => {
+                        self.pattern(*area, *tile, *repeat_x, *repeat_y, |lx, ly| {
+                            let a = (lx - center[0]).atan2(center[1] - ly) - from;
+                            gradient_color(stops, wrap(a.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU))
+                        });
+                    }
+                }
             }
             // drawn as a unit by `draw_list`
             DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => {}
@@ -1243,6 +1349,82 @@ mod tests {
     }
 
     #[test]
+    fn radial_conic_and_layered_backgrounds() {
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect { x, y, w, h };
+        let px = |c: &Canvas, x: usize, y: usize| c.pixels[(y * c.width + x) * 4..(y * c.width + x) * 4 + 3].to_vec();
+        let layer = |css: &str| BgPaint {
+            spec: BgLayer {
+                image: alnilam_css::parse_bg_image(&alnilam_css::Value::Func(css.into()), &|v| match v {
+                    alnilam_css::Value::Length(n, alnilam_css::Unit::Px) => Some(*n),
+                    alnilam_css::Value::Number(n) if *n == 0.0 => Some(0.0),
+                    _ => None,
+                }),
+                ..BgLayer::default()
+            },
+            image: None,
+        };
+        // circle of radius 20 at the centre of a 40x40 box: red at the centre, blue beyond the radius
+        let mut dl = Vec::new();
+        push_background(
+            &mut dl,
+            &r(0.0, 0.0, 40.0, 40.0),
+            &[0.0; 4],
+            &[layer("radial-gradient(circle closest-side, red, blue)")],
+        );
+        let mut c = Canvas::new(40, 40, Color::WHITE);
+        c.paint(&dl, None);
+        let m = px(&c, 20, 20);
+        assert!(m[0] > 240 && m[2] < 20, "{m:?}");
+        assert_eq!(px(&c, 0, 0), vec![0, 0, 255], "corner is past the ending shape");
+        let e = px(&c, 30, 20);
+        assert!(e[0] > 100 && e[2] > 100, "halfway: {e:?}");
+        // ellipse farthest-corner reaches the corners exactly
+        assert_eq!(
+            radial_radii(RadialShape::Ellipse, &RadialSize::FarthestCorner, 10.0, 5.0, 40.0, 10.0),
+            [30.0 * std::f32::consts::SQRT_2, 5.0 * std::f32::consts::SQRT_2]
+        );
+        assert_eq!(
+            radial_radii(RadialShape::Circle, &RadialSize::FarthestSide, 10.0, 5.0, 40.0, 10.0),
+            [30.0, 30.0]
+        );
+        // repeating: 10px rings
+        let mut dl = Vec::new();
+        push_background(
+            &mut dl,
+            &r(0.0, 0.0, 60.0, 4.0),
+            &[0.0; 4],
+            &[layer("repeating-radial-gradient(circle at 0 0, red 0, red 5px, blue 5px, blue 10px)")],
+        );
+        let mut c = Canvas::new(60, 4, Color::WHITE);
+        c.paint(&dl, None);
+        assert_eq!(px(&c, 22, 0), vec![255, 0, 0]);
+        assert_eq!(px(&c, 27, 0), vec![0, 0, 255]);
+        // conic: red quarter on the top-right, blue elsewhere
+        let mut dl = Vec::new();
+        push_background(
+            &mut dl,
+            &r(0.0, 0.0, 20.0, 20.0),
+            &[0.0; 4],
+            &[layer("conic-gradient(red 0 25%, blue 25% 100%)")],
+        );
+        let mut c = Canvas::new(20, 20, Color::WHITE);
+        c.paint(&dl, None);
+        assert_eq!(px(&c, 15, 4), vec![255, 0, 0]);
+        assert_eq!(px(&c, 4, 15), vec![0, 0, 255]);
+        // two layers: the first is on top (a 10x10 lime square over a red fill)
+        let mut top = layer("linear-gradient(lime, lime)");
+        top.spec.repeat_x = false;
+        top.spec.repeat_y = false;
+        top.spec.size = BgSize::Explicit(Some(alnilam_css::LenPct::px(10.0)), Some(alnilam_css::LenPct::px(10.0)));
+        let mut dl = Vec::new();
+        push_background(&mut dl, &r(0.0, 0.0, 20.0, 20.0), &[0.0; 4], &[top, layer("linear-gradient(red, red)")]);
+        let mut c = Canvas::new(20, 20, Color::WHITE);
+        c.paint(&dl, None);
+        assert_eq!(px(&c, 5, 5), vec![0, 255, 0]);
+        assert_eq!(px(&c, 15, 15), vec![255, 0, 0]);
+    }
+
+    #[test]
     fn background_pattern_and_gradient() {
         let r = |x: f32, y: f32, w: f32, h: f32| Rect { x, y, w, h };
         // 2x2 checker (red, green / blue, white) tiled at 2x2 px from (1, 1), repeat-x only
@@ -1252,18 +1434,18 @@ mod tests {
             rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255],
         });
         let bp = BgPaint {
-            spec: Arc::new(Background {
+            spec: BgLayer {
                 image: Some(BgImage::Url("x".into())),
                 repeat_x: true,
                 repeat_y: false,
                 pos_x: alnilam_css::LenPct::px(1.0),
                 pos_y: alnilam_css::LenPct::px(1.0),
                 size: BgSize::Auto,
-            }),
+            },
             image: Some((img, 2.0, 2.0)),
         };
         let mut dl = Vec::new();
-        push_background(&mut dl, &r(0.0, 0.0, 8.0, 6.0), &[0.0; 4], &bp);
+        push_background(&mut dl, &r(0.0, 0.0, 8.0, 6.0), &[0.0; 4], &[bp]);
         let mut c = Canvas::new(8, 6, Color::BLACK);
         c.paint(&dl, None);
         let px = |c: &Canvas, x: usize, y: usize| c.pixels[(y * c.width + x) * 4..(y * c.width + x) * 4 + 3].to_vec();
@@ -1275,14 +1457,14 @@ mod tests {
         assert_eq!(px(&c, 1, 4), vec![0, 0, 0], "no repeat along y");
         // gradient: to right, red → blue over a 100px box, with a 50% stop in between
         let g = BgPaint {
-            spec: Arc::new(Background {
+            spec: BgLayer {
                 image: alnilam_css::parse_bg_image(&alnilam_css::Value::Func("linear-gradient(to right, red, lime 50%, blue)".into()), &|_| None),
-                ..Background::default()
-            }),
+                ..BgLayer::default()
+            },
             image: None,
         };
         let mut dl = Vec::new();
-        push_background(&mut dl, &r(0.0, 0.0, 100.0, 4.0), &[0.0; 4], &g);
+        push_background(&mut dl, &r(0.0, 0.0, 100.0, 4.0), &[0.0; 4], &[g]);
         let mut c = Canvas::new(100, 4, Color::WHITE);
         c.paint(&dl, None);
         let a = px(&c, 0, 2);

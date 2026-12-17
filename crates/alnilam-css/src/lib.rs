@@ -1170,7 +1170,12 @@ pub fn parse_declarations(body: &str) -> Vec<Declaration> {
 /// Parse one `name: value` pair (value without `!important`) and expand shorthands into `out`.
 /// Used by the parser and by the cascade after `var()` substitution.
 pub fn expand_declaration(name: &str, val: &str, important: bool, out: &mut Vec<Declaration>) {
-    let value = parse_values(val);
+    // background lists keep their layer commas
+    let layered = matches!(
+        name,
+        "background" | "background-image" | "background-repeat" | "background-position" | "background-position-x" | "background-position-y" | "background-size"
+    );
+    let value = if layered { parse_layered_values(val) } else { parse_values(val) };
     if value.is_empty() {
         return;
     }
@@ -1213,7 +1218,10 @@ pub fn expand_declaration(name: &str, val: &str, important: bool, out: &mut Vec<
         "margin-block-start" | "padding-block-start" => push(out, name.replace("-block-start", "-top"), value),
         "margin-block-end" | "padding-block-end" => push(out, name.replace("-block-end", "-bottom"), value),
         "background" => {
-            let c = value.iter().find(|v| matches!(v, Value::Color(_))).cloned();
+            // the color belongs to the final layer
+            let c = split_layers(&value)
+                .last()
+                .and_then(|l| l.iter().find(|v| matches!(v, Value::Color(_))).cloned());
             let none = value.iter().any(|v| matches!(v, Value::Keyword(k) if k == "none"));
             // `None` = an image function the painter cannot draw: keep the longhands (and any
             // earlier color, as a fallback) untouched

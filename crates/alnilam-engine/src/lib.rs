@@ -809,11 +809,16 @@ impl Engine {
             height: self.viewport_height,
             scroll_y: self.scroll_y.max(0.0),
         };
-        let lr = alnilam_layout::layout_in_viewport(&dom, &styles, &vp, fm, &intrinsic);
+        let mut lr = alnilam_layout::layout_in_viewport(&dom, &styles, &vp, fm, &intrinsic);
         t.layout = s.elapsed();
 
         let s = Instant::now();
-        let display_list = alnilam_paint::build_display_list_full(&lr.fragments, &images, &backgrounds);
+        let mut backgrounds = backgrounds;
+        let canvas_items = self.propagate_root_background(&dom, &styles, &mut lr, &mut backgrounds);
+        let mut display_list = alnilam_paint::build_display_list_full(&lr.fragments, &images, &backgrounds);
+        if !canvas_items.is_empty() {
+            display_list.splice(0..0, canvas_items);
+        }
         t.display_list = s.elapsed();
 
         Page {
@@ -833,21 +838,28 @@ impl Engine {
     fn load_backgrounds(&self, dom: &Document, styles: &StyleMap, base: Option<&Url>, fetched: &mut Fetched, stats: &mut LoadStats) -> (BgMap, Duration) {
         let mut out = BgMap::new();
         // element → image key (absolute URL, or the source text for data:/local images)
-        let mut wants: Vec<(NodeId, Arc<alnilam_css::Background>, Option<String>)> = Vec::new();
+        // per element: its layers (top first), each with its image key
+        let mut wants: Vec<(NodeId, Vec<KeyedLayer>)> = Vec::new();
         let mut sources: HashMap<String, Option<Url>> = HashMap::new();
         for i in 0..dom.nodes.len() {
             let id = NodeId(i as u32);
             let Some(st) = styles.get(id) else { continue };
             let Some(bg) = st.bg.as_ref().filter(|_| st.paints()) else { continue };
-            match &bg.image {
-                Some(alnilam_css::BgImage::Url(u)) => {
-                    let abs = if u.starts_with("data:") { None } else { base.and_then(|b| b.join(u).ok()) };
-                    let key = abs.as_ref().map_or_else(|| u.clone(), |a| a.to_string());
-                    sources.entry(key.clone()).or_insert(abs);
-                    wants.push((id, Arc::clone(bg), Some(key)));
-                }
-                Some(alnilam_css::BgImage::Linear(_)) => wants.push((id, Arc::clone(bg), None)),
-                None => {}
+            let mut layers = Vec::new();
+            for layer in bg.layers() {
+                let key = match &layer.image {
+                    Some(alnilam_css::BgImage::Url(u)) => {
+                        let abs = if u.starts_with("data:") { None } else { base.and_then(|b| b.join(u).ok()) };
+                        let key = abs.as_ref().map_or_else(|| u.clone(), |a| a.to_string());
+                        sources.entry(key.clone()).or_insert(abs);
+                        Some(key)
+                    }
+                    _ => None,
+                };
+                layers.push((layer, key));
+            }
+            if !layers.is_empty() {
+                wants.push((id, layers));
             }
         }
         if wants.is_empty() {
@@ -898,17 +910,59 @@ impl Engine {
             }
         }
         stats.images_loaded += decoded.len();
-        for (id, spec, key) in wants {
-            let image = match key {
-                Some(k) => match decoded.get(&k) {
-                    Some(d) => Some(d.clone()),
-                    None => continue,
-                },
-                None => None,
-            };
-            out.insert(id, BgPaint { spec, image });
+        for (id, layers) in wants {
+            let paints: Vec<BgPaint> = layers
+                .into_iter()
+                .filter_map(|(spec, key)| {
+                    let image = match key {
+                        Some(k) => Some(decoded.get(&k)?.clone()),
+                        None => None,
+                    };
+                    Some(BgPaint { spec, image })
+                })
+                .collect();
+            if !paints.is_empty() {
+                out.insert(id, paints);
+            }
         }
         (out, net)
+    }
+
+    /// The root element's background images paint the whole canvas (CSS Backgrounds 3 §2.11.2):
+    /// takes the layers of the element the canvas background comes from out of `backgrounds`,
+    /// clears that element's own box color (the canvas paints it) and returns the canvas items.
+    fn propagate_root_background(&self, dom: &Document, styles: &StyleMap, lr: &mut alnilam_layout::LayoutResult, backgrounds: &mut BgMap) -> Vec<DisplayItem> {
+        let Some(src) = root_background_node(dom, styles) else { return Vec::new() };
+        let Some(layers) = backgrounds.remove(&src) else { return Vec::new() };
+        let root = dom.find("html");
+        let mut root_box = None;
+        for f in &mut lr.fragments {
+            if let Fragment::Box {
+                node,
+                border_box,
+                background,
+                border,
+                ..
+            } = f
+            {
+                if *node == src {
+                    *background = alnilam_css::Color::TRANSPARENT;
+                }
+                if Some(*node) == root && root_box.is_none() {
+                    root_box = Some((*border_box, *border));
+                }
+            }
+        }
+        let height = lr.content_height.max(self.viewport_height);
+        let canvas = alnilam_layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: self.viewport_width,
+            h: height,
+        };
+        // an undecorated root has no box fragment: it spans the canvas
+        let (bb, border) = root_box.unwrap_or((canvas, [0.0; 4]));
+        alnilam_paint::canvas_background_items(&canvas, &bb, &border, &layers)
     }
 
     fn get_cached(&self, url: &Url, fetched: &mut Fetched) -> Option<Arc<Response>> {
@@ -1034,10 +1088,24 @@ fn dir_url(dir: &Path) -> Option<Url> {
     Url::from_directory_path(abs).ok()
 }
 
+/// The element whose background becomes the canvas background: the root, or `<body>` when the
+/// root has neither a background color nor a background image (CSS Backgrounds 3 §2.11.2).
+fn root_background_node(dom: &Document, styles: &StyleMap) -> Option<NodeId> {
+    ["html", "body"].iter().find_map(|t| {
+        let n = dom.find(t)?;
+        let s = styles.get(n)?;
+        (s.background.a > 0 || s.has_bg_image()).then_some(n)
+    })
+}
+
+/// A background layer with the key of its `url()` image, if any.
+type KeyedLayer = (alnilam_css::BgLayer, Option<String>);
+
 fn canvas_background(page: &Page) -> Option<alnilam_css::Color> {
-    ["html", "body"]
-        .iter()
-        .find_map(|t| page.dom.find(t).and_then(|n| page.styles.get(n)).map(|s| s.background).filter(|c| c.a > 0))
+    root_background_node(&page.dom, &page.styles)
+        .and_then(|n| page.styles.get(n))
+        .map(|s| s.background)
+        .filter(|c| c.a > 0)
 }
 
 /// Resolve an image URL to bytes without a base URL: `data:` URLs and local paths.
@@ -1061,6 +1129,28 @@ fn fetch_local(src: &str, base: Option<&Path>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_background_image_paints_the_canvas() {
+        let mut e = Engine::headless(100.0);
+        e.viewport_height = 50.0;
+        // body's gradient propagates (html has no background): it covers the canvas outside the
+        // body box too, and the body box does not paint it again
+        let mut p = e.load("<body style='margin:10px;height:40px;background:#00f linear-gradient(red, red) no-repeat 0 0 / 30px 20px'>");
+        let c = e.raster(&mut p, 50);
+        let px = |x: usize, y: usize| c.pixels[(y * c.width + x) * 4..(y * c.width + x) * 4 + 3].to_vec();
+        assert_eq!(px(1, 1), vec![255, 0, 0], "positioned against the root box, painted over the canvas");
+        assert_eq!(px(95, 40), vec![0, 0, 255], "canvas color from body");
+        assert_eq!(px(20, 15), vec![255, 0, 0], "the body box does not repaint its color over the canvas image");
+        assert_eq!(px(50, 30), vec![0, 0, 255]);
+        // html's own background wins over body's
+        let mut p =
+            e.load("<html style='height:60px;background:radial-gradient(circle, lime 0, lime 100%)'><body style='background:red;height:10px;margin:0'>");
+        let c = e.raster(&mut p, 50);
+        let px = |x: usize, y: usize| c.pixels[(y * c.width + x) * 4..(y * c.width + x) * 4 + 3].to_vec();
+        assert_eq!(px(50, 40), vec![0, 255, 0]);
+        assert_eq!(px(50, 5), vec![255, 0, 0], "body paints its own box");
+    }
 
     #[test]
     fn background_images_from_inline_and_sheet() {
