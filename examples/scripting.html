@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>Alnilam + Boa</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; background: #f6f4ff; color: #1d1840; }
+  h1 { margin: 0 0 12px; font-size: 28px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 10px; }
+  .card { width: 160px; padding: 12px; border-radius: 12px; background: white; box-shadow: 0 2px 6px rgba(0,0,0,.15); }
+  .card b { display: block; font-size: 22px; }
+  .even { background: linear-gradient(135deg, #7b5cff, #c55cff); color: white; }
+  #log { margin-top: 16px; padding: 10px; background: #1d1840; color: #b9ffcf; font-family: monospace; border-radius: 8px; }
+</style>
+</head>
+<body>
+<h1 id="title">در حال بارگذاری…</h1>
+<div class="grid" id="grid"></div>
+<div id="log"></div>
+<script>
+  const grid = document.getElementById('grid');
+  const fib = n => n < 2 ? n : fib(n - 1) + fib(n - 2);
+  for (let i = 1; i <= 8; i++) {
+    const c = document.createElement('div');
+    c.className = 'card';
+    c.classList.toggle('even', i % 2 === 0);
+    c.innerHTML = `<b>${fib(i + 10)}</b>fib(${i + 10})`;
+    grid.append(c);
+  }
+</script>
+<script>
+  const lines = [];
+  document.addEventListener('DOMContentLoaded', () => lines.push('DOMContentLoaded'));
+  window.addEventListener('load', () => lines.push('load'));
+  setTimeout(() => {
+    document.getElementById('title').textContent = 'این صفحه را JavaScript ساخت — ' + document.querySelectorAll('.card').length + ' کارت';
+    lines.push('setTimeout(50)');
+    document.getElementById('log').textContent = lines.join(' → ');
+  }, 50);
+</script>
+</body>
+</html>

@@ -54,7 +54,7 @@ More pictures, by version: [screenshots/](screenshots/README.md)
 1. ✅ Showing pages, including Persian
 2. ✅ Opening websites from the internet *(we are here)*
 3. ⏭ A browser window with tabs
-4. Interactive websites (logins, online apps, video)
+4. 🚧 Interactive websites (logins, online apps, video): *in progress, JavaScript now runs inside the engine (0.6 preview)*
 5. Versions for Windows, Mac, Linux and Android
 
 ### Is it free?

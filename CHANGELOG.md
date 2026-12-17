@@ -7,6 +7,18 @@ may contain breaking changes.
 ## [Unreleased] — Sprint 6 (in progress, branch `sprint-6`)
 
 ### Added
+- **JavaScript**: pages' `<script>`s now run inside the engine on [Boa](https://boajs.dev), an
+  ECMAScript engine written in Rust (new `alnilam-js` crate). Inline and `src` classic scripts run
+  in document order before styling; the DOM stays in Alnilam's arena and JS reaches it through a
+  small native surface plus a JS prelude: `Node`/`Element`/`Text`/`Document`, traversal and
+  mutation (`append`, `insertBefore`, `remove`, `cloneNode`, `replaceChildren`…),
+  `querySelector(All)`/`matches`/`closest` on Alnilam's own selector matcher, `innerHTML`/
+  `outerHTML`/`insertAdjacentHTML`, attributes, `classList`, `style`, `dataset`, events with
+  capture and bubbling, `DOMContentLoaded`/`load`, `setTimeout`/`setInterval`/
+  `requestAnimationFrame`/`queueMicrotask` on a bounded virtual-time loop, `console`,
+  `localStorage`. `Engine::scripting` turns it off; `LoadStats` reports scripts run and console
+  output, and errors land in `stats.errors`. Example: `examples/scripting.html`
+  (`screenshots/v0.6.0/scripting.png`).
 - **2-D transforms are drawn in full**: `rotate()`, `skew()`, `skewX()`, `skewY()` and the general
   `matrix()` now paint (previously only translate/scale did). Transforms compose as a full affine
   matrix about the 50% 50% origin; a rotated/skewed stacking context is rasterized offscreen and

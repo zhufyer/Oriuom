@@ -9,3 +9,7 @@ homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
+boa_engine = "0.22.0"
+alnilam-dom = { path = "../alnilam-dom" }
+alnilam-css = { path = "../alnilam-css" }
+alnilam-style = { path = "../alnilam-style" }

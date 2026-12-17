@@ -17,6 +17,7 @@ alnilam-style = { path = "../alnilam-style" }
 alnilam-layout = { path = "../alnilam-layout" }
 alnilam-paint = { path = "../alnilam-paint" }
 alnilam-image = { path = "../alnilam-image" }
+alnilam-js = { path = "../alnilam-js" }
 
 [dev-dependencies]
 alnilam-style = { path = "../alnilam-style" }

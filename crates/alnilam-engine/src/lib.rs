@@ -51,6 +51,8 @@ pub struct Timings {
     pub layout: Duration,
     pub display_list: Duration,
     pub raster: Duration,
+    /// Running the page's scripts (Boa) and their timers.
+    pub script: Duration,
     /// The document was parsed while downloading: `parse` overlaps `net_html` (and is inside it).
     pub streamed: bool,
 }
@@ -59,7 +61,7 @@ impl Timings {
     /// Wall-clock total (overlapping streamed parse time is counted once).
     pub fn total(&self) -> Duration {
         let parse = if self.streamed { Duration::ZERO } else { self.parse };
-        self.net_html + parse + self.net_resources + self.css + self.images + self.style + self.layout + self.display_list + self.raster
+        self.net_html + parse + self.net_resources + self.script + self.css + self.images + self.style + self.layout + self.display_list + self.raster
     }
 }
 
@@ -86,6 +88,9 @@ pub struct LoadStats {
     /// critical path): stylesheets and images the scanner/streamer missed, and `@import`s.
     pub late_fetches: usize,
     pub errors: Vec<String>,
+    /// Scripts executed, and what they printed to `console`.
+    pub scripts: usize,
+    pub console: Vec<String>,
 }
 
 pub struct Page {
@@ -117,6 +122,8 @@ pub struct Engine {
     pub streaming: bool,
     /// Vertical scroll offset the page is laid out and rendered at (`position: fixed` / `sticky`).
     pub scroll_y: f32,
+    /// Run `<script>`s (Boa) before styling. On by default.
+    pub scripting: bool,
 }
 
 /// Subresources found by the preload scanner.
@@ -447,6 +454,7 @@ impl Engine {
             load_resources: true,
             streaming: true,
             scroll_y: 0.0,
+            scripting: true,
         }
     }
 
@@ -613,6 +621,51 @@ impl Engine {
     }
 
     /// Everything after the DOM exists: stylesheets, images, style, layout, display list.
+    /// Collect classic scripts (inline and `src`), run them with `alnilam-js`, return the new DOM.
+    fn run_page_scripts(&self, dom: Document, base: Option<&Url>, stats: &mut LoadStats) -> Document {
+        let mut scripts = Vec::new();
+        for i in 0..dom.nodes.len() {
+            let id = NodeId(i as u32);
+            let Some(e) = dom.element(id) else { continue };
+            if e.name != "script" || dom.get(id).parent.is_none() {
+                continue;
+            }
+            let ty = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+            if !matches!(ty.as_str(), "" | "text/javascript" | "application/javascript" | "text/ecmascript") {
+                continue;
+            }
+            if let Some(src) = e.attr("src") {
+                let Some(u) = base.and_then(|b| b.join(src).ok()).or_else(|| Url::parse(src).ok()) else {
+                    continue;
+                };
+                if !self.load_resources {
+                    continue;
+                }
+                match self.client.get_url(&u) {
+                    Ok(r) if r.is_success() => scripts.push(alnilam_js::Script {
+                        source: r.css_text(),
+                        origin: u.to_string(),
+                    }),
+                    Ok(r) => stats.errors.push(format!("script {u}: HTTP {}", r.status)),
+                    Err(err) => stats.errors.push(format!("script {u}: {err}")),
+                }
+            } else {
+                scripts.push(alnilam_js::Script {
+                    source: style_text(&dom, id),
+                    origin: format!("inline script #{}", scripts.len() + 1),
+                });
+            }
+        }
+        if scripts.is_empty() {
+            return dom;
+        }
+        let (dom, report) = alnilam_js::run_scripts(dom, &scripts);
+        stats.scripts = report.executed;
+        stats.console = report.console;
+        stats.errors.extend(report.errors.into_iter().map(|e| format!("js {e}")));
+        dom
+    }
+
     fn build_page(
         &self,
         mut dom: Document,
@@ -622,6 +675,12 @@ impl Engine {
         mut t: Timings,
         mut stats: LoadStats,
     ) -> Page {
+        // --- scripts: run in document order on the parsed tree, then style the result
+        if self.scripting {
+            let s = Instant::now();
+            dom = self.run_page_scripts(dom, base.as_ref(), &mut stats);
+            t.script = s.elapsed();
+        }
         // --- stylesheets in document order
         let s = Instant::now();
         let mut sheets: Vec<Stylesheet> = Vec::new();
