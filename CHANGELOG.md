@@ -4,10 +4,9 @@ All notable changes to Oriuom and the Alnilam engine. Versions follow
 [Semantic Versioning](https://semver.org/); while the version is `0.x`, any release
 may contain breaking changes.
 
-## [0.5.0] — unreleased · Sprint 5 — "modern layout"
+## [0.5.0] — 2026-12-17 · Sprint 5 — "modern layout"
 
-Engine **Alnilam 0.5.0**, browser **Oriuom 0.5.0**. Sprint complete on branch `sprint-5`
-(98 tests); not yet merged or released.
+Engine **Alnilam 0.5.0**, browser **Oriuom 0.5.0**. Sprint 5 complete (98 tests).
 
 ### Added
 - **CSS Grid Layout** (`display: grid | inline-grid`):
